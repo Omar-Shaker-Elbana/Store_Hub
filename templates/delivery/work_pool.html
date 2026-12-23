@@ -65,6 +65,7 @@
   .mission-sub{font-size:12px;color:var(--muted);margin-top:2px}
   .kind-badge{display:inline-flex;align-items:center;font-size:10.5px;font-weight:700;padding:3px 10px;border-radius:999px;text-transform:uppercase;letter-spacing:.03em;flex-shrink:0}
   .kind-badge.pickup{background:#fff4e0;color:#b45309}
+  .kind-badge.return_pickup,.kind-badge.return_dropoff{background:#f3e8ff;color:#7e22ce}
   .kind-badge.dropoff{background:var(--accent-light);color:var(--accent)}
 
   .mission-foot{display:flex;align-items:center;justify-content:space-between;gap:12px;padding-top:12px;margin-top:4px;border-top:1px solid var(--border)}
@@ -119,13 +120,14 @@
 
   <div class="hero">
     <h1>Delivery Work Pool</h1>
-    <p>Claim pickup or dropoff missions. Once claimed, you have 24 hours to finish before it goes back in the pool.</p>
+    <p>Claim pickup, dropoff or return missions. Once claimed, you have 24 hours to finish before it goes back in the pool.</p>
   </div>
 
   <div class="filter-row">
     <a href="{% url 'delivery:work_pool' %}" class="{% if not kind %}active{% endif %}">All</a>
     <a href="{% url 'delivery:work_pool' %}?kind=pickup" class="{% if kind == 'pickup' %}active{% endif %}">Pickup</a>
     <a href="{% url 'delivery:work_pool' %}?kind=dropoff" class="{% if kind == 'dropoff' %}active{% endif %}">Dropoff</a>
+    <a href="{% url 'delivery:work_pool' %}?kind=returns" class="{% if kind == 'returns' %}active{% endif %}">Returns</a>
   </div>
 
   <div class="pool-grid">

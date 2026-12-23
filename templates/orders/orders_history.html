@@ -1,0 +1,26 @@
+{% extends "returns/_base.html" %}
+{% block title %}My orders{% endblock %}
+{% block content %}
+  <div class="page-head"><h1>My orders</h1></div>
+  <div class="card table-scroll">
+    <table>
+      <thead><tr><th>Order</th><th>Placed</th><th>Stores</th><th>Status</th></tr></thead>
+      <tbody>
+        {% for o in page_obj %}
+          <tr>
+            <td><a href="{% url 'past_order' o.id %}">#{{ o.id }}</a></td>
+            <td class="muted">{{ o.created_at|date:"M j, Y" }}</td>
+            <td>{% for s in o.store_orders.all %}{{ s.store.name }}{% if not forloop.last %}, {% endif %}{% endfor %}</td>
+            <td><span class="pill">{{ o.status }}</span></td>
+          </tr>
+        {% empty %}
+          <tr><td colspan="4" class="empty-row">You haven't ordered anything yet.</td></tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  <div class="pager">
+    {% if page_obj.has_previous %}<a href="?page={{ page_obj.previous_page_number }}">Newer</a>{% endif %}
+    {% if page_obj.has_next %}<a href="?page={{ page_obj.next_page_number }}">Older</a>{% endif %}
+  </div>
+{% endblock %}

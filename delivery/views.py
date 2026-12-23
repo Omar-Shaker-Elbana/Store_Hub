@@ -8,7 +8,7 @@ from django.utils import timezone
 from orders.models import Order
 
 from . import services
-from .models import DeliveryClaim, DeliveryMission
+from .models import CASH_KINDS, DeliveryClaim, DeliveryMission
 
 
 def courier_required(view):
@@ -87,7 +87,7 @@ def claim_detail(request, claim_id):
         "claim": claim,
         "mission": claim.mission,
         "can_act": claim.courier_id == request.user.id and claim.is_active,
-        "needs_cash": claim.mission.kind in ("dropoff", "return_dropoff")
+        "needs_cash": claim.mission.kind in CASH_KINDS
         and claim.mission.cod_amount > 0,
         "now": timezone.now(),
     }

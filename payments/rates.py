@@ -26,6 +26,10 @@ RETURN_CHECK_FEE_PER_ITEM = Decimal("0.50")
 # set equal to what the courier is paid for it so the platform nets zero.
 RETURN_REDELIVERY_FEE = COURIER_TRIP_FEE
 
+# What a customer pays, in cash, to the courier who collects a return. Charged
+# whatever the verdict, so the platform never pays for that trip itself.
+RETURN_PICKUP_CHARGE = COURIER_TRIP_FEE
+
 CENT = Decimal("0.01")
 
 

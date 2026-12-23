@@ -1,0 +1,35 @@
+{% extends "returns/_base.html" %}
+{% block title %}Order #{{ order.id }}{% endblock %}
+{% block content %}
+  <div class="page-head">
+    <h1>Order #{{ order.id }}</h1>
+    <p class="head-sub">{{ order.status }}. {{ order.shipping_address }}. <a href="{% url 'delivery:order_tracking' order.id %}">Track delivery</a></p>
+  </div>
+  {% if window_closed %}<div class="card muted">The return window for this order has passed.</div>{% endif %}
+  {% for so in store_orders %}
+    <div class="card">
+      <h3>{{ so.store.name }} <span class="pill">{{ so.status }}</span></h3>
+      {% for item in so.lines %}
+        <div style="padding:14px 0;border-top:1px solid var(--border)">
+          <strong>{{ item.quantity }} &times; {{ item.product.name|default:"Item" }}</strong>
+          <span class="muted">${{ item.price_at_purchase|floatformat:2 }} each</span>
+          {% for r in item.filed %}
+            <div><a href="{% url 'returns:return_detail' r.id %}">Return #{{ r.id }}: {{ r.get_status_display }} ({{ r.quantity }})</a></div>
+          {% endfor %}
+          {% if item.returnable %}
+            <details style="margin-top:8px">
+              <summary style="cursor:pointer;color:var(--accent);font-weight:600">Return item</summary>
+              <p class="muted">A courier will collect it. You pay <strong>${{ pickup_charge|floatformat:2 }}</strong> in cash at pickup, and the refund goes to your wallet once the store accepts. If the store rejects it, you also pay to have it brought back.</p>
+              <form method="post" action="{% url 'returns:file_return' item.id %}" class="withdraw-row">
+                {% csrf_token %}
+                <label>Quantity <input type="number" name="quantity" value="1" min="1" max="{{ item.returnable }}" style="min-width:80px;max-width:90px"></label>
+                <input name="reason" maxlength="500" placeholder="Reason (optional)" style="flex:1;min-width:200px;padding:11px;border:1px solid var(--border);border-radius:10px">
+                <button class="btn">File return</button>
+              </form>
+            </details>
+          {% endif %}
+        </div>
+      {% endfor %}
+    </div>
+  {% endfor %}
+{% endblock %}

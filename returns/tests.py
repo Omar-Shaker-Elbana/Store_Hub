@@ -130,7 +130,7 @@ class FileReturnTests(ReturnsTestCase):
         self.assertEqual(mission.kind, "return_pickup")
         self.assertEqual(mission.status, "open")
         self.assertEqual(mission.fee, Decimal("20.00"))
-        self.assertEqual(mission.cod_amount, 0)
+        self.assertEqual(mission.cod_amount, Decimal("20.00"))
         # straight to the merchant, never the warehouse
         self.assertIsNone(mission.warehouse)
         self.assertEqual(mission.pickup_address, order.shipping_address)
@@ -289,7 +289,8 @@ class ReturnPickupTripTests(ReturnsTestCase):
         self.assertEqual(ret.status, "received")
         self.assertIsNotNone(ret.received_at)
         self.assertEqual(payments.wallet_balance(self.courier2) - courier_before, Decimal("20.00"))
-        self.assertEqual(bal(self.platform()) - platform_before, Decimal("-20.00"))
+        # the customer's cash pays for the courier
+        self.assertEqual(bal(self.platform()) - platform_before, Decimal("0.00"))
         self.assertIn(ret, services.inspection_pool(so.store))
         self.assertEqual(self.pickup_mission(ret).status, "completed")
 
@@ -369,13 +370,12 @@ class ReturnPickupTripTests(ReturnsTestCase):
 class InspectionPoolTests(ReturnsTestCase):
     def test_helpers_and_managers_can_claim_others_cannot(self):
         ret, _, so = self.received()
-        owner = self.make_staff(ret.store, "owner")
         outsider = dt.make_user("outsider")
-        for user in (owner, outsider, self.shopper):
+        for user in (outsider, self.shopper):
             claim, error = services.claim_return(return_id=ret.pk, store=ret.store, user=user)
             self.assertIsNone(claim)
             self.assertIn("permission", error)
-        for role in ("helper", "manager"):
+        for role in ("owner", "helper", "manager"):
             user = self.make_staff(ret.store, role)
             claim, error = services.claim_return(return_id=ret.pk, store=ret.store, user=user)
             self.assertIsNone(error, role)
@@ -706,6 +706,9 @@ class RejectedReturnTests(ReturnsTestCase):
         self.pick_up(claim, self.courier3)
         self.expire(claim)
         delivery_services.release_expired_claims()
+        # the courier holds the item, so it must not reopen on its own
+        self.assertNotIn(mission, delivery_services.open_missions())
+        delivery_services.force_release_claim(claim_id=claim.pk)
         self.assertIn(mission, delivery_services.open_missions())
         ret.refresh_from_db()
         self.assertEqual(ret.status, "rejected")
@@ -861,7 +864,7 @@ class ReturnViewTests(ReturnsTestCase):
     def test_store_pool_is_forbidden_to_non_staff(self):
         _, so, _ = self.delivered()
         owner = self.make_staff(so.store, "owner")
-        for user in (owner, dt.make_user("outsider"), self.shopper):
+        for user in (dt.make_user("outsider"), self.shopper):
             self.client.force_login(user)
             self.assertEqual(
                 self.client.get(reverse("returns:inspection_pool", args=[so.store_id])).status_code, 403
@@ -905,3 +908,80 @@ class RateTests(ReturnsTestCase):
         self.assertEqual(RETURN_REDELIVERY_FEE, Decimal("20.00"))
         self.assertEqual(return_check_fee(0), Decimal("0.00"))
         self.assertEqual(return_check_fee(5), Decimal("2.50"))
+
+
+class ReturnSafeguardTests(ReturnsTestCase):
+    def test_owner_can_inspect(self):
+        ret, _, _ = self.received()
+        self.claim_inspection(ret, self.make_staff(ret.store, "owner"))
+
+    def test_nobody_inspects_their_own_return(self):
+        ret, _, so = self.received()
+        Membership.objects.create(user=self.shopper, store=so.store, role="helper")
+        claim, error = services.claim_return(return_id=ret.pk, store=ret.store, user=self.shopper)
+        self.assertIsNone(claim)
+        self.assertEqual(error, services.OWN_RETURN_ERROR)
+
+    def test_sole_member_cannot_file(self):
+        _, so, item = self.delivered()
+        Membership.objects.create(user=self.shopper, store=so.store, role="helper")
+        ret, error = services.file_return(order_item_id=item.pk, user=self.shopper, quantity=1)
+        self.assertIsNone(ret)
+        self.assertIn("only person", error)
+
+    def test_collected_return_cannot_expire_or_be_cancelled(self):
+        _, _, item = self.delivered()
+        ret = self.file(item)
+        claim = self.claim(self.pickup_mission(ret))
+        self.pick_up(claim)
+        self.expire(claim)
+        delivery_services.release_expired_claims()
+        claim.refresh_from_db()
+        self.assertEqual(claim.status, "picked_up")
+        delivery_services.force_release_claim(claim_id=claim.pk)
+        _, error = services.cancel_return(return_id=ret.pk, user=self.shopper)
+        self.assertIn("courier already has", error)
+
+    def test_pickup_needs_cash_confirmation(self):
+        _, _, item = self.delivered()
+        ret = self.file(item)
+        mission = self.pickup_mission(ret)
+        claim = self.claim(mission)
+        self.pick_up(claim)
+        _, error = delivery_services.complete_claim(
+            claim_id=claim.pk, user=claim.courier, code=mission.confirmation_code
+        )
+        self.assertIn("cash", error)
+
+    def test_pages_render_for_a_browser(self):
+        order, so, item = self.delivered()
+        html = {"HTTP_ACCEPT": "text/html"}
+        self.client.force_login(self.shopper)
+        for url in (reverse("orders_history"), reverse("past_order", args=[order.pk])):
+            self.assertEqual(self.client.get(url, **html).status_code, 200)
+        response = self.client.post(
+            reverse("returns:file_return", args=[item.pk]), {"quantity": 1}, **html
+        )
+        ret = ReturnRequest.objects.get()
+        self.assertRedirects(response, reverse("returns:return_detail", args=[ret.pk]),
+                             fetch_redirect_response=False)
+        for url in (reverse("returns:my_returns"),
+                    reverse("returns:return_detail", args=[ret.pk]),
+                    reverse("past_order", args=[order.pk])):
+            self.assertContains(self.client.get(url, **html), "Return")
+        self.carry_to_store(ret)
+        self.client.force_login(self.make_staff(so.store, "owner"))
+        for name in ("returns:inspection_pool", "returns:store_returns"):
+            response = self.client.get(reverse(name, args=[so.store_id]), **html)
+            self.assertContains(response, item.product.name)
+        claim = self.client.post(
+            reverse("returns:claim_return", args=[so.store_id, ret.pk]), **html
+        )
+        self.assertEqual(claim.status_code, 302)
+        done = self.client.post(
+            reverse("returns:finish_inspection", args=[ReturnClaim.objects.get().pk]),
+            {"decision": "accepted"}, **html
+        )
+        self.assertEqual(done.status_code, 302)
+        ret.refresh_from_db()
+        self.assertEqual(ret.status, "refunded")

@@ -17,6 +17,7 @@ from .models import (
     MAX_ACTIVE_CLAIMS,
     MAX_CODE_ATTEMPTS,
     PICKUP_FEE,
+    CASH_KINDS,
     RETURN_DROPOFF_FEE,
     RETURN_KINDS,
     RETURN_PICKUP_FEE,
@@ -89,7 +90,9 @@ def open_missions(kind=None):
     qs = DeliveryMission.objects.filter(status="open").exclude(
         claims__status__in=ACTIVE
     )
-    if kind in dict(DeliveryMission.KIND_CHOICES):
+    if kind == "returns":
+        qs = qs.filter(kind__in=RETURN_KINDS)
+    elif kind in dict(DeliveryMission.KIND_CHOICES):
         qs = qs.filter(kind=kind)
     return qs
 
@@ -370,6 +373,7 @@ def create_return_pickup_mission(return_request):
                 dropoff_contact=store_contact,
                 items_snapshot=_return_items_snapshot(return_request),
                 fee=RETURN_PICKUP_FEE,
+                cod_amount=return_request.pickup_fee,
             )
     except IntegrityError:  # a concurrent creator won the race
         return (
@@ -530,9 +534,12 @@ def release_expired_claims():
     release_expired_delivery_claims command."""
     now = timezone.now()
     ids = list(
-        DeliveryClaim.objects.filter(status__in=ACTIVE, deadline__lte=now).values_list(
-            "id", flat=True
-        )
+        DeliveryClaim.objects.filter(status__in=ACTIVE, deadline__lte=now)
+        # A courier who already holds a customer's return keeps the mission:
+        # reopening it would send the next courier to collect an item that is
+        # no longer there. Staff can still force-release it.
+        .exclude(status="picked_up", mission__kind__in=RETURN_KINDS)
+        .values_list("id", flat=True)
     )
     released = 0
     for claim_id in ids:
@@ -680,7 +687,7 @@ def complete_claim(*, claim_id, user, code="", cash_collected=False):
         return None, f"That confirmation code is incorrect ({left} attempt(s) left)."
 
     collects_cash = (
-        mission.kind in ("dropoff", "return_dropoff") and mission.cod_amount > 0
+        mission.kind in CASH_KINDS and mission.cod_amount > 0
     )
     if collects_cash and not cash_collected:
         return None, f"Confirm you collected {mission.cod_amount} in cash first."

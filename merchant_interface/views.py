@@ -112,7 +112,12 @@ def show_store(request, store_id):
     for product in store_products:
         product.cover = next(iter(product.images.all()), None)
 
-    context = {"store": store, "store_products": store_products}
+    context = {
+        "store": store,
+        "store_products": store_products,
+        "is_store_member": request.user.is_authenticated
+        and Membership.objects.filter(user=request.user, store=store).exists(),
+    }
 
     if request.headers.get("x-requested-with") == "XMLHttpRequest":
         return render(request, "merchant_interface/_product_cards.html", context)

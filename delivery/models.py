@@ -28,6 +28,8 @@ RETURN_REDELIVERY_BILL = RETURN_REDELIVERY_FEE
 
 # Mission kinds that are part of a return, not of an outgoing order.
 RETURN_KINDS = ("return_pickup", "return_dropoff")
+# Mission kinds on which the courier may have cash to collect.
+CASH_KINDS = ("dropoff", "return_pickup", "return_dropoff")
 
 
 def new_confirmation_code():

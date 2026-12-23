@@ -260,6 +260,27 @@ def refund_return(return_request):
 
 
 @transaction.atomic
+def record_return_pickup_fee(return_request, amount):
+    """Book the cash the courier collected when picking up a return."""
+    amount = money(amount or ZERO)
+    if amount <= 0:
+        return None
+    ref = f"return_pickup:{return_request.pk}"
+    platform = _lock(platform_account())
+    if _already_paid(platform, "return_fee", ref):
+        return None
+    return _post(
+        platform,
+        amount,
+        "return_fee",
+        f"Pickup fee for return #{return_request.pk}",
+        order_id=return_request.order_id,
+        store_id=return_request.store_id,
+        ref=ref,
+    )
+
+
+@transaction.atomic
 def record_return_redelivery_fee(return_request, amount):
     """The courier collected the re-delivery fee in cash from the customer;
     book it to the platform (which pays the courier for that trip)."""
@@ -661,6 +682,12 @@ def platform_summary():
         "courier_month": total("delivery_trip", month_start, negate=True),
         "packing_total": total("packing", negate=True),
         "packing_month": total("packing", month_start, negate=True),
+        "refunds_total": total("return_refund", negate=True),
+        "refunds_month": total("return_refund", month_start, negate=True),
+        "inspection_total": total("return_check", negate=True),
+        "inspection_month": total("return_check", month_start, negate=True),
+        "return_fees_total": total("return_fee"),
+        "return_fees_month": total("return_fee", month_start),
         # Courier/packing pay already advanced for orders whose cash hasn't
         # arrived yet; it comes back with the shipping fee on delivery.
         "in_flight": -in_flight,

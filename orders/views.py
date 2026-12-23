@@ -262,10 +262,28 @@ def past_order(request, order_id):
         user=request.user,
     )
 
+    from payments.rates import RETURN_PICKUP_CHARGE
+    from returns import services as returns_services
+
+    window_closed = returns_services.window_closed(order)
+    store_orders = list(order.store_orders.all())
+    for store_order in store_orders:
+        store_order.lines = list(store_order.items.all())
+        for item in store_order.lines:
+            item.returnable = (
+                returns_services.returnable_quantity(item)
+                if store_order.status == "Delivered" and not window_closed
+                else 0
+            )
+            item.filed = list(item.returns.exclude(status="cancelled"))
+
     return render(
         request,
         "orders/past_order.html",
         {
             "order": order,
+            "store_orders": store_orders,
+            "window_closed": window_closed,
+            "pickup_charge": RETURN_PICKUP_CHARGE,
         },
     )

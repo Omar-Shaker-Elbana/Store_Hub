@@ -84,6 +84,10 @@ class ReturnRequest(models.Model):
     refund_amount = models.DecimalField(
         max_digits=10, decimal_places=2, null=True, blank=True
     )
+    # Paid in cash to the courier who collects the item.
+    pickup_fee = models.DecimalField(
+        max_digits=8, decimal_places=2, default=Decimal("0.00")
+    )
     redelivery_fee = models.DecimalField(
         max_digits=8, decimal_places=2, default=Decimal("0.00")
     )

@@ -20,21 +20,23 @@ from django.db import transaction
 from django.utils import timezone
 
 from delivery import services as delivery_services
-from delivery.models import DeliveryClaim
+from delivery.models import DeliveryClaim, DeliveryMission
 from merchant_interface.models import Membership
 from notifications.models import Notification
 from orders.models import OrderItem
 from payments import services as payments_services
-from payments.rates import RETURN_REDELIVERY_FEE, money, return_check_fee
+from payments.rates import RETURN_PICKUP_CHARGE, RETURN_REDELIVERY_FEE, money, return_check_fee
 from products.models import Product
 
 from .models import CLAIM_DURATION, RETURN_WINDOW_DAYS, ReturnClaim, ReturnRequest
 
 logger = logging.getLogger(__name__)
 
-# Only these Membership roles work the return-inspection pool (the same
-# people who work the in-store fulfillment pool).
-STAFF_ROLES = ("helper", "manager")
+# Membership roles that may inspect returns. Owners are included so a store
+# run by one person doesn't leave returns stuck.
+STAFF_ROLES = ("owner", "helper", "manager")
+
+OWN_RETURN_ERROR = "You can't inspect your own return."
 
 MAX_REASON_LENGTH = 500
 
@@ -66,7 +68,7 @@ def is_store_member(user, store):
 
 def eligible_membership(user, store):
     """The user's Membership at `store` if they may inspect returns there
-    (helper or manager), else None."""
+    (any store role), else None."""
     if not user.is_authenticated:
         return None
     return Membership.objects.filter(
@@ -91,6 +93,12 @@ def spent_quantity(order_item):
 
 def returnable_quantity(order_item):
     return max((order_item.quantity or 0) - spent_quantity(order_item), 0)
+
+
+def window_closed(order):
+    if RETURN_WINDOW_DAYS is None or not order.delivered_at:
+        return False
+    return timezone.now() > order.delivered_at + timedelta(days=RETURN_WINDOW_DAYS)
 
 
 # ---------------------------------------------------------------------------
@@ -118,10 +126,8 @@ def file_return(*, order_item_id, user, quantity, reason=""):
     if store_order.status != "Delivered":
         return None, "Only items from delivered orders can be returned."
 
-    if RETURN_WINDOW_DAYS is not None and order.delivered_at:
-        deadline = order.delivered_at + timedelta(days=RETURN_WINDOW_DAYS)
-        if timezone.now() > deadline:
-            return None, f"The {RETURN_WINDOW_DAYS}-day return window for this order has passed."
+    if window_closed(order):
+        return None, f"The {RETURN_WINDOW_DAYS}-day return window for this order has passed."
 
     try:
         quantity = int(quantity)
@@ -139,6 +145,13 @@ def file_return(*, order_item_id, user, quantity, reason=""):
     if item.price_at_purchase is None or item.price_at_purchase <= 0:
         return None, "This item has no recorded price, so it can't be returned here."
 
+    members = Membership.objects.filter(store=store_order.store, role__in=STAFF_ROLES)
+    if members.filter(user=user).exists() and not members.exclude(user=user).exists():
+        return None, (
+            "You're the only person at this store, so nobody else could inspect "
+            "this return."
+        )
+
     reason = (reason or "").strip()
     if len(reason) > MAX_REASON_LENGTH:
         return None, f"Keep the reason under {MAX_REASON_LENGTH} characters."
@@ -153,6 +166,7 @@ def file_return(*, order_item_id, user, quantity, reason=""):
         unit_price=item.price_at_purchase,
         quantity=quantity,
         reason=reason,
+        pickup_fee=RETURN_PICKUP_CHARGE,
     )
     _, error = delivery_services.create_return_pickup_mission(ret)
     if error:  # pragma: no cover - pickup creation has no failure path today
@@ -161,13 +175,15 @@ def file_return(*, order_item_id, user, quantity, reason=""):
     _notify(
         user,
         f"Return #{ret.pk} filed: a courier will collect {quantity} x "
-        f"{ret.product_name} and take it to {ret.store.name}.",
+        f"{ret.product_name} and take it to {ret.store.name}. Have "
+        f"${ret.pickup_fee} in cash ready for the courier.",
     )
     _notify_store(
         ret.store,
         f"A customer is returning {quantity} x {ret.product_name} "
         f"(order #{order.pk}). It will reach you for inspection soon.",
         roles=("owner", "manager"),
+        exclude_user=user,
     )
     return ret, None
 
@@ -183,8 +199,12 @@ def cancel_return(*, return_id, user):
 
     mission = _live_return_mission(ret, "return_pickup")
     if mission is not None:
-        holding = DeliveryClaim.objects.filter(mission=mission, status="picked_up").exists()
-        if holding:
+        # Lock the mission and its claims so a courier can't mark the pickup
+        # between this check and the cancellation. A claim that was ever
+        # picked up counts, even if staff later released it.
+        DeliveryMission.objects.select_for_update().get(pk=mission.pk)
+        claims = list(DeliveryClaim.objects.select_for_update().filter(mission=mission))
+        if any(c.picked_up_at for c in claims):
             return None, "A courier already has the item — it can't be cancelled now."
         delivery_services.cancel_mission(mission, "the customer cancelled the return.")
 
@@ -240,6 +260,8 @@ def on_mission_completed(mission, claim, courier):
         ret.status = "received"
         ret.received_at = timezone.now()
         ret.save(update_fields=["status", "received_at"])
+        if claim.cash_collected:
+            payments_services.record_return_pickup_fee(ret, mission.cod_amount)
         _notify(
             ret.customer,
             f"{ret.store.name} received your return #{ret.pk} and will inspect it shortly.",
@@ -287,14 +309,16 @@ def get_active_claim(ret):
     return ret.claims.filter(status="claimed").first()
 
 
-def inspection_pool(store):
-    """Returns that reached the store and nobody is inspecting right now."""
-    return (
+def inspection_pool(store, user=None):
+    """Returns that reached the store and nobody is inspecting right now.
+    Pass `user` to leave out returns they filed themselves."""
+    qs = (
         ReturnRequest.objects.filter(store=store, status="received")
         .exclude(claims__status="claimed")
         .select_related("order", "customer")
         .order_by("received_at")
     )
+    return qs.exclude(customer=user) if user else qs
 
 
 def incoming_returns(store):
@@ -335,6 +359,8 @@ def claim_return(*, return_id, store, user):
         return None, "Return not found."
     if ret.status != "received":
         return None, "This return is no longer available to inspect."
+    if ret.customer_id == user.id:
+        return None, OWN_RETURN_ERROR
     if get_active_claim(ret):
         return None, "Someone else just claimed this return."
 
@@ -409,6 +435,8 @@ def finish_inspection(*, claim_id, user, accepted, note=""):
     ).get(pk=claim.return_request_id)
     if ret.status != "received":
         return None, "This return is no longer waiting for inspection."
+    if ret.customer_id == user.id:
+        return None, OWN_RETURN_ERROR
 
     now = timezone.now()
     claim.status = "finished"
