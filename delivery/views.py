@@ -87,7 +87,8 @@ def claim_detail(request, claim_id):
         "claim": claim,
         "mission": claim.mission,
         "can_act": claim.courier_id == request.user.id and claim.is_active,
-        "needs_cash": claim.mission.kind == "dropoff" and claim.mission.cod_amount > 0,
+        "needs_cash": claim.mission.kind in ("dropoff", "return_dropoff")
+        and claim.mission.cod_amount > 0,
         "now": timezone.now(),
     }
     return render(request, "delivery/claim_detail.html", context)
@@ -143,7 +144,10 @@ def order_tracking(request, order_id):
         pk=order_id,
         user=request.user,
     )
-    missions = DeliveryMission.objects.filter(order=order).order_by("created_at")
+    # Return trips are tracked on the return itself, not on the order.
+    missions = DeliveryMission.objects.filter(
+        order=order, kind__in=("pickup", "dropoff")
+    ).order_by("created_at")
     out_claim = (
         DeliveryClaim.objects.filter(
             mission__order=order, mission__kind="dropoff", status="picked_up"

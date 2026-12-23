@@ -17,7 +17,14 @@ from merchant_interface.models import Membership
 from orders.models import Order, StoreOrder
 
 from .models import Account, LedgerEntry, OrderSettlement, PayrollRun
-from .rates import CENT, WAREHOUSE_PACK_FEE, money, platform_fee, shipping_fee
+from .rates import (
+    CENT,
+    WAREHOUSE_PACK_FEE,
+    money,
+    platform_fee,
+    return_check_fee,
+    shipping_fee,
+)
 
 ZERO = Decimal("0.00")
 # Only these roles can be on a monthly salary (owners are always on a profit
@@ -152,6 +159,124 @@ def pay_packer(warehouse_claim):
         "packing",
         f"Packed order #{order_id}",
         order_id=order_id,
+        ref=ref,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Returns: inspection pay, customer refund, re-delivery fee
+# ---------------------------------------------------------------------------
+
+
+@transaction.atomic
+def pay_inspector(return_claim):
+    """Credit the store helper/manager who checked a returned item: 0.50 per
+    item, paid by the platform. Safe to call twice for the same claim."""
+    amount = return_check_fee(return_claim.items_checked)
+    if amount <= 0:
+        return None
+    ref = f"return_claim:{return_claim.pk}"
+    request = return_claim.return_request
+    platform = _lock(platform_account())
+    wallet = _lock(user_account(return_claim.claimant))
+    if _already_paid(wallet, "return_check", ref):
+        return None
+    _post(
+        platform,
+        -amount,
+        "return_check",
+        f"Return check pay to {return_claim.claimant}: return #{request.pk}",
+        order_id=request.order_id,
+        store_id=request.store_id,
+        ref=ref,
+    )
+    return _post(
+        wallet,
+        amount,
+        "return_check",
+        f"Checked {return_claim.items_checked} returned item(s) — return #{request.pk}",
+        order_id=request.order_id,
+        store_id=request.store_id,
+        ref=ref,
+    )
+
+
+@transaction.atomic
+def refund_return(return_request):
+    """Give the customer back what they paid for the returned items.
+
+    It reverses the sale: the platform hands back the 1% it took and the
+    store treasury hands back the rest. A treasury can never go below zero
+    (payroll may already have paid its balance out), so whatever the
+    treasury cannot cover is advanced by the platform. Idempotent per
+    return. Returns the customer's ledger entry (None if already refunded).
+    """
+    gross = money(return_request.amount)
+    if gross <= 0:
+        return None
+    ref = f"return:{return_request.pk}"
+    platform = _lock(platform_account())
+    treasury = _lock(store_account(return_request.store))
+    wallet = _lock(user_account(return_request.customer))
+    if _already_paid(wallet, "return_refund", ref):
+        return None
+
+    owed_by_store = gross - platform_fee(gross)
+    from_store = max(min(owed_by_store, treasury.balance), ZERO)
+    from_platform = gross - from_store
+    order_id = return_request.order_id
+    store_id = return_request.store_id
+    if from_store > 0:
+        _post(
+            treasury,
+            -from_store,
+            "return_refund",
+            f"Refund to {return_request.customer}: return #{return_request.pk}",
+            order_id=order_id,
+            store_id=store_id,
+            ref=ref,
+        )
+    if from_platform > 0:
+        _post(
+            platform,
+            -from_platform,
+            "return_refund",
+            f"Platform share of refund (1% fee back + any treasury shortfall): "
+            f"return #{return_request.pk}",
+            order_id=order_id,
+            store_id=store_id,
+            ref=ref,
+        )
+    return _post(
+        wallet,
+        gross,
+        "return_refund",
+        f"Refund for returned {return_request.product_name} "
+        f"(x{return_request.quantity}) — order #{order_id}",
+        order_id=order_id,
+        store_id=store_id,
+        ref=ref,
+    )
+
+
+@transaction.atomic
+def record_return_redelivery_fee(return_request, amount):
+    """The courier collected the re-delivery fee in cash from the customer;
+    book it to the platform (which pays the courier for that trip)."""
+    amount = money(amount or ZERO)
+    if amount <= 0:
+        return None
+    ref = f"return:{return_request.pk}"
+    platform = _lock(platform_account())
+    if _already_paid(platform, "return_fee", ref):
+        return None
+    return _post(
+        platform,
+        amount,
+        "return_fee",
+        f"Re-delivery fee for rejected return #{return_request.pk}",
+        order_id=return_request.order_id,
+        store_id=return_request.store_id,
         ref=ref,
     )
 

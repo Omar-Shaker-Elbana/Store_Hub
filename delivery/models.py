@@ -7,7 +7,7 @@ from django.utils import timezone
 
 from merchant_interface.models import Store
 from orders.models import Order, StoreOrder
-from payments.rates import COURIER_TRIP_FEE
+from payments.rates import COURIER_TRIP_FEE, RETURN_REDELIVERY_FEE
 from warehouse.models import Warehouse
 
 User = settings.AUTH_USER_MODEL
@@ -20,6 +20,14 @@ MAX_CODE_ATTEMPTS = 5  # wrong confirmation codes before a claim locks
 # is one trip, warehouse -> shopper is another.
 PICKUP_FEE = COURIER_TRIP_FEE
 DROPOFF_FEE = COURIER_TRIP_FEE
+# Returns: customer -> merchant, and (rejected returns) merchant -> customer.
+RETURN_PICKUP_FEE = COURIER_TRIP_FEE
+RETURN_DROPOFF_FEE = COURIER_TRIP_FEE
+# The customer is billed this on a rejected return's trip back (cash).
+RETURN_REDELIVERY_BILL = RETURN_REDELIVERY_FEE
+
+# Mission kinds that are part of a return, not of an outgoing order.
+RETURN_KINDS = ("return_pickup", "return_dropoff")
 
 
 def new_confirmation_code():
@@ -63,6 +71,10 @@ class DeliveryMission(models.Model):
     PICKUP  = merchant location -> warehouse, carrying ONLY that store's
               StoreOrder items.
     DROPOFF = warehouse -> shopper, carrying the whole order.
+    RETURN_PICKUP  = customer -> the merchant (NOT the warehouse), carrying
+                     the returned units for inspection.
+    RETURN_DROPOFF = merchant -> customer, for a return the merchant
+                     rejected. The customer pays the re-delivery fee in cash.
 
     Who holds a mission is tracked by DeliveryClaim rows (same pattern as
     fulfillment.OrderClaim), so every attempt stays in history.
@@ -71,6 +83,8 @@ class DeliveryMission(models.Model):
     KIND_CHOICES = (
         ("pickup", "Merchant → Warehouse"),
         ("dropoff", "Warehouse → Shopper"),
+        ("return_pickup", "Return: Customer → Merchant"),
+        ("return_dropoff", "Return: Merchant → Customer"),
     )
     STATUS_CHOICES = (
         ("open", "Open"),
@@ -78,7 +92,7 @@ class DeliveryMission(models.Model):
         ("cancelled", "Cancelled"),
     )
 
-    kind = models.CharField(max_length=10, choices=KIND_CHOICES)
+    kind = models.CharField(max_length=14, choices=KIND_CHOICES)
     status = models.CharField(max_length=10, choices=STATUS_CHOICES, default="open")
     order = models.ForeignKey(
         Order, on_delete=models.CASCADE, related_name="delivery_missions"
@@ -90,8 +104,22 @@ class DeliveryMission(models.Model):
         blank=True,
         related_name="delivery_missions",
     )
+    # Return of an item: the mission belongs to a ReturnRequest. (store_order
+    # stays empty on those, so cancelling a store order can never touch them.)
+    return_request = models.ForeignKey(
+        "returns.ReturnRequest",
+        on_delete=models.CASCADE,
+        null=True,
+        blank=True,
+        related_name="delivery_missions",
+    )
+    # Empty for return missions: returns never pass through the warehouse.
     warehouse = models.ForeignKey(
-        Warehouse, on_delete=models.PROTECT, related_name="missions"
+        Warehouse,
+        on_delete=models.PROTECT,
+        null=True,
+        blank=True,
+        related_name="missions",
     )
 
     # Snapshots, so later edits don't change a mission that's already live.
@@ -125,10 +153,24 @@ class DeliveryMission(models.Model):
                 condition=models.Q(kind="dropoff") & ~models.Q(status="cancelled"),
                 name="one_live_dropoff_per_order",
             ),
+            models.UniqueConstraint(
+                fields=["return_request"],
+                condition=models.Q(kind="return_pickup") & ~models.Q(status="cancelled"),
+                name="one_live_return_pickup_per_return",
+            ),
+            models.UniqueConstraint(
+                fields=["return_request"],
+                condition=models.Q(kind="return_dropoff") & ~models.Q(status="cancelled"),
+                name="one_live_return_dropoff_per_return",
+            ),
         ]
 
     def __str__(self):
         return f"{self.get_kind_display()} for Order #{self.order_id} ({self.status})"
+
+    @property
+    def is_return(self):
+        return self.kind in RETURN_KINDS
 
     @property
     def item_count(self):
