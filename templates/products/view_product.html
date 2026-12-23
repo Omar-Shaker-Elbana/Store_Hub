@@ -512,7 +512,7 @@
         <div class="review-card">
           <div class="review-card-head">
             <span class="review-author">{{ review.user.get_full_name|default:review.user.username }}</span>
-            <span class="review-date">{{ review.created_at|date:"M d, Y" }}</span>
+            <span class="review-date">{{ review.creation_date|date:"M d, Y" }}</span>
           </div>
           <span class="stars-display">
             {% for i in "12345" %}
@@ -534,7 +534,14 @@
 
     <div class="review-form-box">
       {% if request.user.is_authenticated %}
-        {% if has_purchased %}
+        {% if is_store_member %}
+          <div class="review-gate">
+            <span class="icon">
+              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10Z"/></svg>
+            </span>
+            <span>You're a member of {{ product.store.name }}, so you can't review its products.</span>
+          </div>
+        {% elif has_purchased %}
           <h4>{% if review_form.instance.pk %}Update your review{% else %}Write a review{% endif %}</h4>
           <form method="POST">
             {% csrf_token %}

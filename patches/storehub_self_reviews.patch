@@ -1,0 +1,338 @@
+diff --git a/README.md b/README.md
+index 3774b82..0e1c6dd 100644
+--- a/README.md
++++ b/README.md
+@@ -38,7 +38,7 @@ Built with Django's MTV pattern across **8 decoupled apps**, the project emphasi
+ ### For Shoppers
+ - **Browse stores** — explore all stores by niche or nationality
+ - **Product discovery** — view detailed product pages with specs and images
+-- **Reviews** — leave a star rating and comment on purchased products *(one review per user per product enforced at DB level)*
++- **Reviews** — leave a star rating and comment on purchased products *(one review per user per product enforced at DB level; store members can't review their own store's products)*
+ - **Wishlist / Cart** *(in progress)*
+ 
+ ### Platform-wide
+diff --git a/products/models.py b/products/models.py
+index b9a7e20..24631a8 100644
+--- a/products/models.py
++++ b/products/models.py
+@@ -1,8 +1,9 @@
+ from django.conf import settings
++from django.core.exceptions import ValidationError
+ from django.core.validators import MaxValueValidator, MinValueValidator
+ from django.db import models
+ 
+-from merchant_interface.models import Store
++from merchant_interface.models import Membership, Store
+ 
+ # Create your models here.
+ User = settings.AUTH_USER_MODEL
+@@ -100,6 +101,24 @@ class Product_Image(models.Model):
+         ]
+ 
+ 
++SELF_REVIEW_ERROR = "You can't review products from a store you're a member of."
++
++
++class ReviewQuerySet(models.QuerySet):
++    def independent(self):
++        """Reviews by people with no role in the reviewed product's store.
++        Only these are shown or counted towards a rating. Checked at read time,
++        so a review is also hidden if its author joins the store later."""
++        return self.exclude(
++            models.Exists(
++                Membership.objects.filter(
++                    user=models.OuterRef("user"),
++                    store=models.OuterRef("product__store"),
++                )
++            )
++        )
++
++
+ class Review(models.Model):
+     user = models.ForeignKey(User, on_delete=models.CASCADE, related_name="reviews")
+     product = models.ForeignKey(
+@@ -111,6 +130,20 @@ class Review(models.Model):
+     comment = models.CharField(max_length=500, null=True, blank=True)
+     creation_date = models.DateField(auto_now_add=True, null=True, blank=True)
+ 
++    objects = ReviewQuerySet.as_manager()
++
++    def clean(self):
++        # Covers the admin; the product page checks membership itself.
++        super().clean()
++        if (
++            self.user_id
++            and self.product_id
++            and Membership.objects.filter(
++                user_id=self.user_id, store__products=self.product_id
++            ).exists()
++        ):
++            raise ValidationError(SELF_REVIEW_ERROR)
++
+     class Meta:
+         constraints = [
+             models.UniqueConstraint(
+diff --git a/products/tests.py b/products/tests.py
+index 0f547c9..3ccced2 100644
+--- a/products/tests.py
++++ b/products/tests.py
+@@ -759,7 +759,7 @@ class ViewProductViewTests(ProductsTestBase):
+ 
+     def test_reviews_are_shown_newest_first(self):
+         older = Review.objects.create(
+-            user=self.owner, product=self.product, stars=3, comment="Just okay"
++            user=self.shopper, product=self.product, stars=3, comment="Just okay"
+         )
+         Review.objects.filter(id=older.id).update(creation_date="2020-01-01")
+         newer = Review.objects.create(
+diff --git a/products/tests_self_reviews.py b/products/tests_self_reviews.py
+new file mode 100644
+index 0000000..52efaf9
+--- /dev/null
++++ b/products/tests_self_reviews.py
+@@ -0,0 +1,130 @@
++"""Store members can't review their own store's products."""
++
++from decimal import Decimal
++
++from django.contrib.auth.models import User
++from django.contrib.messages import get_messages
++from django.core.cache import cache
++from django.core.exceptions import ValidationError
++from django.test import TestCase
++from django.urls import reverse
++
++from merchant_interface.models import Membership, Niche, Store
++from orders.models import Order, OrderItem, StoreOrder
++from shopper_interface.models import CartItem
++from shopper_interface.recommendations import get_popular_products
++
++from .models import SELF_REVIEW_ERROR, Category, Product, Review
++
++
++class SelfReviewTests(TestCase):
++    def setUp(self):
++        cache.clear()
++        self.store = Store.objects.create(
++            name="Mugs", niche=Niche.objects.create(name="Home")
++        )
++        self.product = Product.objects.create(
++            name="Mug",
++            store=self.store,
++            category=Category.objects.create(name="Kitchen"),
++            selling_price=Decimal("12.00"),
++            current_stock=10,
++        )
++        self.shopper = User.objects.create_user("shopper", password="pass12345")
++        self.url = reverse("view_product", args=[self.product.id])
++
++    def member(self, role="owner"):
++        user = User.objects.create_user(role, password="pass12345")
++        self.join(user, self.store, role)
++        return user
++
++    def join(self, user, store, role):
++        # Owners must be paid in profit percentage.
++        wage_type = "percentage" if role == "owner" else "salary"
++        Membership.objects.create(
++            user=user, store=store, role=role, wage_type=wage_type
++        )
++
++    def buy(self, user):
++        order = Order.objects.create(user=user)
++        store_order = StoreOrder.objects.create(
++            order=order, store=self.store, status="Delivered"
++        )
++        OrderItem.objects.create(
++            store_order=store_order,
++            product=self.product,
++            quantity=1,
++            price_at_purchase=Decimal("12.00"),
++        )
++
++    def post_review(self, user, stars=5):
++        self.client.force_login(user)
++        return self.client.post(
++            self.url, {"submit_review_btn": "1", "stars": stars, "comment": "Nice"}
++        )
++
++    def test_no_member_of_any_role_can_review(self):
++        for role in ("owner", "manager", "helper"):
++            with self.subTest(role=role):
++                user = self.member(role)
++                self.buy(user)
++                response = self.post_review(user)
++                self.assertIn(
++                    SELF_REVIEW_ERROR,
++                    [str(m) for m in get_messages(response.wsgi_request)],
++                )
++                self.assertFalse(Review.objects.filter(user=user).exists())
++
++    def test_member_sees_the_reason_instead_of_the_form(self):
++        user = self.member()
++        self.buy(user)
++        self.client.force_login(user)
++        response = self.client.get(self.url)
++        self.assertContains(response, "You're a member of Mugs")
++        self.assertNotContains(response, 'name="submit_review_btn"')
++
++    def test_member_can_still_buy(self):
++        self.client.force_login(self.member())
++        self.client.post(self.url, {"add_to_cart_btn": "1"})
++        self.assertEqual(CartItem.objects.get().product, self.product)
++
++    def test_shopper_can_still_review_and_date_is_shown(self):
++        self.buy(self.shopper)
++        self.post_review(self.shopper, stars=4)
++        review = Review.objects.get(user=self.shopper)
++        response = self.client.get(self.url)
++        self.assertContains(response, "1 review")
++        self.assertContains(response, review.creation_date.strftime("%b %d, %Y"))
++
++    def test_existing_review_is_hidden_once_the_author_joins(self):
++        Review.objects.create(
++            user=self.shopper, product=self.product, stars=5, comment="Before I joined"
++        )
++        self.assertContains(self.client.get(self.url), "Before I joined")
++        self.join(self.shopper, self.store, "helper")
++        response = self.client.get(self.url)
++        self.assertNotContains(response, "Before I joined")
++        self.assertContains(response, "0 reviews")
++        self.assertEqual(Review.objects.count(), 1)  # hidden, not deleted
++
++    def test_membership_elsewhere_does_not_matter(self):
++        other = Store.objects.create(name="Other", niche=self.store.niche)
++        self.join(self.shopper, other, "owner")
++        self.buy(self.shopper)
++        self.post_review(self.shopper)
++        self.assertEqual(Review.objects.independent().count(), 1)
++
++    def test_member_stars_do_not_count_towards_ranking(self):
++        # One honest 1-star keeps the product out; a member's 5 must not lift it.
++        Review.objects.create(user=self.shopper, product=self.product, stars=1)
++        Review.objects.create(user=self.member(), product=self.product, stars=5)
++        self.assertNotIn(self.product, get_popular_products())
++
++    def test_only_member_reviews_counts_as_unrated(self):
++        Review.objects.create(user=self.member(), product=self.product, stars=1)
++        self.assertIn(self.product, get_popular_products())
++
++    def test_model_validation_blocks_it_for_the_admin(self):
++        review = Review(user=self.member(), product=self.product, stars=5)
++        with self.assertRaises(ValidationError):
++            review.full_clean()
+diff --git a/products/views.py b/products/views.py
+index 899a935..37e5706 100644
+--- a/products/views.py
++++ b/products/views.py
+@@ -10,8 +10,8 @@ from shopper_interface.recommendations import get_related_products
+ 
+ from .forms import (ProductForm, ProductImageFormSet, Review_Form, SpecFormSet,
+                     Suggest_Category_Form)
+-from .models import (Category, Product, Review, Spec, SpecType,
+-                     SuggestedCategory)
++from .models import (SELF_REVIEW_ERROR, Category, Product, Review, Spec,
++                     SpecType, SuggestedCategory)
+ 
+ # Create your views here.
+ 
+@@ -196,7 +196,13 @@ def View_Product(request, product_id):
+     has_purchased = False
+     existing_review = None
+     review_form = None
+-    if request.user.is_authenticated:
++    is_store_member = (
++        request.user.is_authenticated
++        and Membership.objects.filter(
++            user=request.user, store=product.store
++        ).exists()
++    )
++    if request.user.is_authenticated and not is_store_member:
+         has_purchased = OrderItem.objects.filter(
+             store_order__order__user=request.user,
+             store_order__status="Delivered",
+@@ -209,7 +215,8 @@ def View_Product(request, product_id):
+             review_form = Review_Form(instance=existing_review)
+ 
+     reviews = (
+-        Review.objects.filter(product=product)
++        Review.objects.independent()
++        .filter(product=product)
+         .select_related("user")
+         .order_by("-creation_date")
+     )
+@@ -220,6 +227,7 @@ def View_Product(request, product_id):
+         "related_products": get_related_products(product, limit=8),
+         "primary_image": primary_image,
+         "has_purchased": has_purchased,
++        "is_store_member": is_store_member,
+         "review_form": review_form,
+         "reviews": reviews,
+     }
+@@ -252,7 +260,9 @@ def View_Product(request, product_id):
+             messages.success(request, f"{product.name} added to wishlist!")
+ 
+         elif "submit_review_btn" in request.POST:
+-            if not has_purchased:
++            if is_store_member:
++                messages.error(request, SELF_REVIEW_ERROR)
++            elif not has_purchased:
+                 messages.error(
+                     request, "You can only review products you've purchased."
+                 )
+diff --git a/shopper_interface/recommendations.py b/shopper_interface/recommendations.py
+index 7b7eebd..b31b331 100644
+--- a/shopper_interface/recommendations.py
++++ b/shopper_interface/recommendations.py
+@@ -7,7 +7,7 @@ from django.utils import timezone
+ 
+ from merchant_interface.models import Store
+ from orders.models import OrderItem
+-from products.models import Product
++from products.models import Product, Review
+ 
+ from .models import Interaction, StoreFollow
+ 
+@@ -53,7 +53,12 @@ def get_popular_products(limit=10, category=None):
+         if category:
+             qs = qs.filter(category=category)
+         qs = (
+-            qs.annotate(avg_rating=Avg("reviews__stars"))
++            qs.annotate(
++                avg_rating=Avg(
++                    "reviews__stars",
++                    filter=Q(reviews__in=Review.objects.independent()),
++                )
++            )
+             .filter(Q(avg_rating__gte=MIN_RATING) | Q(avg_rating__isnull=True))
+             .order_by("-sold", "-avg_rating")[:limit]
+         )
+diff --git a/templates/products/view_product.html b/templates/products/view_product.html
+index 202c69e..e6d8113 100644
+--- a/templates/products/view_product.html
++++ b/templates/products/view_product.html
+@@ -512,7 +512,7 @@
+         <div class="review-card">
+           <div class="review-card-head">
+             <span class="review-author">{{ review.user.get_full_name|default:review.user.username }}</span>
+-            <span class="review-date">{{ review.created_at|date:"M d, Y" }}</span>
++            <span class="review-date">{{ review.creation_date|date:"M d, Y" }}</span>
+           </div>
+           <span class="stars-display">
+             {% for i in "12345" %}
+@@ -534,7 +534,14 @@
+ 
+     <div class="review-form-box">
+       {% if request.user.is_authenticated %}
+-        {% if has_purchased %}
++        {% if is_store_member %}
++          <div class="review-gate">
++            <span class="icon">
++              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10Z"/></svg>
++            </span>
++            <span>You're a member of {{ product.store.name }}, so you can't review its products.</span>
++          </div>
++        {% elif has_purchased %}
+           <h4>{% if review_form.instance.pk %}Update your review{% else %}Write a review{% endif %}</h4>
+           <form method="POST">
+             {% csrf_token %}

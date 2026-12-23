@@ -7,7 +7,7 @@ from django.utils import timezone
 
 from merchant_interface.models import Store
 from orders.models import OrderItem
-from products.models import Product
+from products.models import Product, Review
 
 from .models import Interaction, StoreFollow
 
@@ -53,7 +53,12 @@ def get_popular_products(limit=10, category=None):
         if category:
             qs = qs.filter(category=category)
         qs = (
-            qs.annotate(avg_rating=Avg("reviews__stars"))
+            qs.annotate(
+                avg_rating=Avg(
+                    "reviews__stars",
+                    filter=Q(reviews__in=Review.objects.independent()),
+                )
+            )
             .filter(Q(avg_rating__gte=MIN_RATING) | Q(avg_rating__isnull=True))
             .order_by("-sold", "-avg_rating")[:limit]
         )

@@ -38,7 +38,7 @@ Built with Django's MTV pattern across **8 decoupled apps**, the project emphasi
 ### For Shoppers
 - **Browse stores** — explore all stores by niche or nationality
 - **Product discovery** — view detailed product pages with specs and images
-- **Reviews** — leave a star rating and comment on purchased products *(one review per user per product enforced at DB level)*
+- **Reviews** — leave a star rating and comment on purchased products *(one review per user per product enforced at DB level; store members can't review their own store's products)*
 - **Wishlist / Cart** *(in progress)*
 
 ### Platform-wide

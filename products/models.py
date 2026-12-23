@@ -1,8 +1,9 @@
 from django.conf import settings
+from django.core.exceptions import ValidationError
 from django.core.validators import MaxValueValidator, MinValueValidator
 from django.db import models
 
-from merchant_interface.models import Store
+from merchant_interface.models import Membership, Store
 
 # Create your models here.
 User = settings.AUTH_USER_MODEL
@@ -100,6 +101,24 @@ class Product_Image(models.Model):
         ]
 
 
+SELF_REVIEW_ERROR = "You can't review products from a store you're a member of."
+
+
+class ReviewQuerySet(models.QuerySet):
+    def independent(self):
+        """Reviews by people with no role in the reviewed product's store.
+        Only these are shown or counted towards a rating. Checked at read time,
+        so a review is also hidden if its author joins the store later."""
+        return self.exclude(
+            models.Exists(
+                Membership.objects.filter(
+                    user=models.OuterRef("user"),
+                    store=models.OuterRef("product__store"),
+                )
+            )
+        )
+
+
 class Review(models.Model):
     user = models.ForeignKey(User, on_delete=models.CASCADE, related_name="reviews")
     product = models.ForeignKey(
@@ -110,6 +129,20 @@ class Review(models.Model):
     )
     comment = models.CharField(max_length=500, null=True, blank=True)
     creation_date = models.DateField(auto_now_add=True, null=True, blank=True)
+
+    objects = ReviewQuerySet.as_manager()
+
+    def clean(self):
+        # Covers the admin; the product page checks membership itself.
+        super().clean()
+        if (
+            self.user_id
+            and self.product_id
+            and Membership.objects.filter(
+                user_id=self.user_id, store__products=self.product_id
+            ).exists()
+        ):
+            raise ValidationError(SELF_REVIEW_ERROR)
 
     class Meta:
         constraints = [

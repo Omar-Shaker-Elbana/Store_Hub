@@ -10,8 +10,8 @@ from shopper_interface.recommendations import get_related_products
 
 from .forms import (ProductForm, ProductImageFormSet, Review_Form, SpecFormSet,
                     Suggest_Category_Form)
-from .models import (Category, Product, Review, Spec, SpecType,
-                     SuggestedCategory)
+from .models import (SELF_REVIEW_ERROR, Category, Product, Review, Spec,
+                     SpecType, SuggestedCategory)
 
 # Create your views here.
 
@@ -196,7 +196,13 @@ def View_Product(request, product_id):
     has_purchased = False
     existing_review = None
     review_form = None
-    if request.user.is_authenticated:
+    is_store_member = (
+        request.user.is_authenticated
+        and Membership.objects.filter(
+            user=request.user, store=product.store
+        ).exists()
+    )
+    if request.user.is_authenticated and not is_store_member:
         has_purchased = OrderItem.objects.filter(
             store_order__order__user=request.user,
             store_order__status="Delivered",
@@ -209,7 +215,8 @@ def View_Product(request, product_id):
             review_form = Review_Form(instance=existing_review)
 
     reviews = (
-        Review.objects.filter(product=product)
+        Review.objects.independent()
+        .filter(product=product)
         .select_related("user")
         .order_by("-creation_date")
     )
@@ -220,6 +227,7 @@ def View_Product(request, product_id):
         "related_products": get_related_products(product, limit=8),
         "primary_image": primary_image,
         "has_purchased": has_purchased,
+        "is_store_member": is_store_member,
         "review_form": review_form,
         "reviews": reviews,
     }
@@ -252,7 +260,9 @@ def View_Product(request, product_id):
             messages.success(request, f"{product.name} added to wishlist!")
 
         elif "submit_review_btn" in request.POST:
-            if not has_purchased:
+            if is_store_member:
+                messages.error(request, SELF_REVIEW_ERROR)
+            elif not has_purchased:
                 messages.error(
                     request, "You can only review products you've purchased."
                 )

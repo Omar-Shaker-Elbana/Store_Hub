@@ -759,7 +759,7 @@ class ViewProductViewTests(ProductsTestBase):
 
     def test_reviews_are_shown_newest_first(self):
         older = Review.objects.create(
-            user=self.owner, product=self.product, stars=3, comment="Just okay"
+            user=self.shopper, product=self.product, stars=3, comment="Just okay"
         )
         Review.objects.filter(id=older.id).update(creation_date="2020-01-01")
         newer = Review.objects.create(
