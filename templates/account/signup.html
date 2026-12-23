@@ -270,6 +270,7 @@
 
     <form method="POST" action="{% url 'account_signup' %}" enctype="multipart/form-data">
       {% csrf_token %}
+      {{ redirect_field }}
 
       <div class="avatar-upload">
         <label for="{{ form.picture.id_for_label }}" class="avatar-circle">

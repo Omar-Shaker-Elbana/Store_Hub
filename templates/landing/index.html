@@ -1,172 +1,226 @@
 {% load static %}
 <!DOCTYPE html>
-<html>
-  <head>
-    <title>StoreHub — Your gate to future</title>
-    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <title>StoreHub — Your gate to future</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="description" content="StoreHub is one platform for selling and shopping. Open your online store, or order from independent stores and pay cash on delivery.">
+  <link rel="shortcut icon" href="{% static 'landing/imgs/favicon.png' %}" type="image/x-icon">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Poppins:wght@600;700;800&family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="{% static 'landing/style/landing.css' %}">
+  <script>document.documentElement.classList.add('js');</script>
+  <script src="{% static 'landing/js/landing.js' %}" defer></script>
+</head>
 
-    <link rel="stylesheet" href="{% static 'landing/style/style.css' %}">
-    <link rel="shortcut icon" href="{% static 'landing/imgs/favicon.png' %}" type="image/x-icon">
-  </head>
+<body>
+  <a class="skip" href="#main">Skip to content</a>
 
-  <body>
-    <nav>
-      <a href="#" class="brand">
-        <img src="{% static 'landing/imgs/logo.png' %}" alt="StoreHub logo" id="logo">
-      </a>
-
-      <div class="nav-links">
-        <a href="#merchants">For Merchants</a>
-        <a href="#customers">For Customers</a>
-        {% if user.is_authenticated %}
-          <a href="{% url 'profile' %}" class="get-started" style="padding:8px 20px;">Profile</a>
-        {% else %}
-          <a href="{% url 'account_signup' %}" class="get-started" style="padding:8px 20px;">Get Started</a>
-        {% endif %}
-      </div>
-    </nav>
-
-    <div id="toast-stack" style="position:fixed;top:20px;right:20px;z-index:9998;display:flex;flex-direction:column;gap:10px;max-width:340px">
-      {% if messages %}
-        {% for message in messages %}
-          <div class="toast {% if message.tags == 'success' %}success{% else %}error{% endif %}"
-               style="background:#fff;border-left:4px solid {% if message.tags == 'success' %}#16a34a{% else %}#ef4444{% endif %};border-radius:10px;box-shadow:0 12px 40px rgba(26,73,170,.14);padding:13px 16px;font-size:14px;font-weight:500;font-family:'Inter',system-ui,-apple-system,sans-serif;color:#1e293b;display:flex;align-items:center;gap:10px;">
-            {% if message.tags == 'success' %}
-              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="#16a34a" stroke-width="2.5"><path d="M20 6 9 17l-5-5"/></svg>
-            {% else %}
-              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="#ef4444" stroke-width="2.5"><circle cx="12" cy="12" r="10"/><path d="M12 8v4M12 16h.01"/></svg>
-            {% endif %}
-            <span>{{ message }}</span>
-          </div>
-        {% endfor %}
+  <header class="nav" id="nav">
+    <a href="{% url 'home' %}" class="brand">
+      <img src="{% static 'landing/imgs/logo-cropped.png' %}" alt="StoreHub" width="507" height="162">
+    </a>
+    <nav class="nav-links" aria-label="Main">
+      <a href="#how" class="nav-anchor" data-role="merchant">For merchants</a>
+      <a href="#how" class="nav-anchor" data-role="shopper">For shoppers</a>
+      <a href="#journey" class="nav-anchor">Order tracking</a>
+      {% if user.is_authenticated %}
+        <a href="{% url 'profile' %}" class="btn btn-orange btn-sm">Profile</a>
+      {% else %}
+        <a href="{% url 'account_login' %}" class="nav-login">Log in</a>
+        <a href="{% url 'account_signup' %}" class="btn btn-orange btn-sm">Get started</a>
       {% endif %}
-    </div>
+    </nav>
+    <span class="progress" aria-hidden="true"></span>
+  </header>
 
-    <section class="section1" id="section1">
-      <div class="s1left">
-        <h2>One Platform for <br><span>Selling & Shopping</span></h2>
-        <p>Build your online store or discover trusted merchants</p>
-        <a href="#selling" style="background:#2563EB;margin-right:8px;">Start Selling</a>
-        <a href="#shopping">Start Shopping</a>
-      </div>
-      
-      <div class="s1right">
-        <img src="{% static 'landing/imgs/hero.png' %}" alt="hero image">
-      </div>
-    </section>
-    <section class="how-it-works">
-  
-
-  <div class="hiw-columns" id="hiw">
-    <div class="merchant" id="merchants">
-      <h3>For Merchants</h3>
-      <div class="merchant-steps">
-        <div class="step">
-          <div class="step-number">1</div>
-          <h4>Create Account</h4>
-          <p>Sign up and set up your merchant account in minutes</p>
-        </div>
-        <div class="step">
-          <div class="step-number">2</div>
-          <h4>Add Products</h4>
-          <p>Upload your products with photos and detailed descriptions</p>
-        </div>
-        <div class="step">
-          <div class="step-number">3</div>
-          <h4>Start Selling</h4>
-          <p>Begin selling to thousands of customers online</p>
-        </div>
-      </div>
-    </div>
-
-    <div class="customer" id="customers">
-      <h3>For Customers</h3>
-      <div class="customer-steps">
-        <div class="step">
-          <div class="step-number">1</div>
-          <h4>Browse Stores</h4>
-          <p>Explore a wide variety of stores and products</p>
-        </div>
-        <div class="step">
-          <div class="step-number">2</div>
-          <h4>Add to Cart</h4>
-          <p>Select your favorite items and add to your cart</p>
-        </div>
-        <div class="step">
-          <div class="step-number">3</div>
-          <h4>Receive Order</h4>
-          <p>Track and receive your order at your doorstep</p>
-        </div>
-      </div>
-    </div>
+  <div id="toast-stack" role="status">
+    {% for message in messages %}
+      <div class="toast {% if message.tags == 'success' %}success{% else %}error{% endif %}">{{ message }}</div>
+    {% endfor %}
   </div>
-</section>
 
-    <section class="recommended" id="recommended">
-      <h3>Recommended for you</h3>
-      {% include 'related_products/recommended_products.html' %}
-    </section>
+  <main id="main">
 
-    <footer class="footer">
-      <div class="footer-container">
-        <div class="footer-section newsletter">
-          <h3>Join Our Newsletter</h3>
-          <p>Get the latest updates and exclusive offers delivered to your inbox</p>
-          <form class="newsletter-form">
-            <input type="email" placeholder="Enter your email" required>
-            <button type="submit">Subscribe</button>
-          </form>
+    <!-- Hero -->
+    <section class="hero">
+      <div class="hero-copy">
+        <h1>
+          <span class="line"><span>One platform for</span></span>
+          <span class="line"><span class="orange">selling &amp; shopping</span></span>
+        </h1>
+        <p>Open your own online store, or order from independent merchants in one cart and pay cash when it arrives.</p>
+        <div class="actions">
+          <a href="{% url 'account_signup' %}?next={% url 'become_merchant' %}" class="btn btn-blue magnetic">Start selling</a>
+          <a href="{% url 'account_signup' %}" class="btn btn-orange magnetic">Start shopping</a>
+        </div>
+      </div>
+
+      <!-- Illustration: a shopper adds an item, the merchant receives the order -->
+      <div class="scene" id="scene" aria-hidden="true">
+        <div class="blob blob-a"></div>
+        <div class="blob blob-b"></div>
+
+        <div class="shop layer" data-depth="8">
+          <div class="awning">
+            <i></i><i></i><i></i><i></i><i></i><i></i>
+          </div>
+          <div class="shop-body">
+            <div class="item" data-name="Hoodie" data-price="$38">
+              <svg viewBox="0 0 64 64"><path fill="#2563EB" d="M22 8c3 6 17 6 20 0l14 8 4 24-10 2-2-12v26H16V30l-2 12-10-2 4-24z"/><path fill="#1a49aa" d="M23 40h18l4 10H19z"/></svg>
+              <b>Hoodie</b><span>$38</span>
+            </div>
+            <div class="item" data-name="Headphones" data-price="$59">
+              <svg viewBox="0 0 64 64"><path fill="none" stroke="#1e293b" stroke-width="6" stroke-linecap="round" d="M11 40V32a21 21 0 0 1 42 0v8"/><rect x="6" y="36" width="15" height="21" rx="7" fill="#ff9922"/><rect x="43" y="36" width="15" height="21" rx="7" fill="#ff9922"/></svg>
+              <b>Headphones</b><span>$59</span>
+            </div>
+            <div class="item" data-name="Mug" data-price="$12">
+              <svg viewBox="0 0 64 64"><path fill="none" stroke="#F59E0B" stroke-width="6" d="M44 26h5a8 8 0 0 1 0 17h-7"/><path fill="#F59E0B" d="M10 18h36v30a10 10 0 0 1-10 10H20a10 10 0 0 1-10-10z"/><path fill="none" stroke="#94a3b8" stroke-width="3" stroke-linecap="round" d="M22 4c-3 4 3 5 0 9M34 4c-3 4 3 5 0 9"/></svg>
+              <b>Mug</b><span>$12</span>
+            </div>
+          </div>
         </div>
 
-        <div class="footer-section quick-links">
-          <h4>Quick Links</h4>
-          <ul>
-            <li><a href="#merchants">For Merchants</a></li>
-            <li><a href="#customers">For Customers</a></li>
-            <li><a href="#">About Us</a></li>
-            <li><a href="#">Contact</a></li>
-            <li><a href="#">Terms & Conditions</a></li>
-            <li><a href="#">Privacy Policy</a></li>
-          </ul>
+        <div class="cart-chip layer" data-depth="22">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 8h14l-1 13H6zM9 8V6a3 3 0 0 1 6 0v2"/></svg>
+          <span id="cartCount">0</span>
         </div>
 
-        <div class="footer-section company">
-          <h4>Company</h4>
-          <ul>
-            <li><a href="#">Blog</a></li>
-            <li><a href="#">Careers</a></li>
-            <li><a href="#">Press</a></li>
-            <li><a href="#">Support</a></li>
-          </ul>
-        </div>
-
-        <div class="footer-section social">
-          <h4>Follow Us</h4>
-          <div class="social-links">
-            <a href="#" aria-label="Facebook">f</a>
-            <a href="#" aria-label="Twitter">𝕏</a>
-            <a href="#" aria-label="LinkedIn">in</a>
-            <a href="#" aria-label="Instagram">📷</a>
+        <div class="dash layer" data-depth="16">
+          <div class="dash-head"><strong>Your store</strong><em class="live">Live</em></div>
+          <div class="bars"><i style="--h:34%"></i><i style="--h:52%"></i><i style="--h:41%"></i><i style="--h:66%"></i><i style="--h:58%"></i><i style="--h:80%"></i></div>
+          <div class="order-note" id="orderNote">
+            <span class="dot"></span>
+            <span><b>New order</b><small id="orderText">Hoodie, $38</small></span>
           </div>
         </div>
       </div>
+    </section>
 
-      <div class="footer-bottom">
-        <p>&copy; 2026 StoreHub. All rights reserved.</p>
+    <!-- Order journey -->
+    <section class="journey" id="journey">
+      <div class="head reveal">
+        <h2>Follow one order from shelf to doorstep</h2>
+        <p>Merchants and shoppers see the same status. Pick a step to see what happens there.</p>
       </div>
-    </footer>
 
-  <script>
-    document.addEventListener('DOMContentLoaded', function () {
-      document.querySelectorAll('#toast-stack .toast').forEach(function (toast, i) {
-        setTimeout(function () {
-          toast.style.transition = 'all .35s ease';
-          toast.style.opacity = '0';
-          toast.style.transform = 'translateX(30px)';
-          setTimeout(function () { toast.remove(); }, 400);
-        }, 4200 + i * 150);
-      });
-    });
-  </script>
-  </body>
+      <div class="track reveal" id="track">
+        <div class="rail" aria-hidden="true">
+          <div class="rail-fill" id="railFill"></div>
+          <div class="truck" id="truck">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 7h11v9H3zM14 10h4l3 3v3h-7"/><circle cx="7" cy="17" r="1.8"/><circle cx="17" cy="17" r="1.8"/></svg>
+          </div>
+        </div>
+        <div class="stages" role="tablist" aria-label="Order status">
+          <button role="tab" data-shopper="Your order is placed. Nothing to pay yet." data-merchant="A new order appears in your store's work pool.">Pending</button>
+          <button role="tab" data-shopper="The store is getting your items ready." data-merchant="Someone on your team claims the order and prepares it.">Processing</button>
+          <button role="tab" data-shopper="Your items have left the store." data-merchant="A courier takes your package to the warehouse.">Shipped</button>
+          <button role="tab" data-shopper="Items from your stores are packed into one package." data-merchant="The warehouse team receives your items and packs the order.">At warehouse</button>
+          <button role="tab" data-shopper="A courier is on the way. Have your cash ready." data-merchant="The package is on its way to your customer.">Out for delivery</button>
+          <button role="tab" data-shopper="It's at your door. Enjoy." data-merchant="Cash is collected and your earnings go to the store wallet.">Delivered</button>
+        </div>
+        <div class="views" role="tabpanel" aria-live="off">
+          <div class="view view-shopper"><h3>The shopper sees</h3><p id="shopperText">Your order is placed. Nothing to pay yet.</p></div>
+          <div class="view view-merchant"><h3>The merchant sees</h3><p id="merchantText">A new order appears in your store's work pool.</p></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- How it works -->
+    <section class="how" id="how">
+      <span id="merchants" class="anchor"></span><span id="customers" class="anchor"></span>
+      <div class="head reveal">
+        <h2>How it works</h2>
+        <div class="switch" role="tablist" aria-label="Choose your side">
+          <span class="pill" aria-hidden="true"></span>
+          <button role="tab" id="tab-merchant" aria-controls="panel-merchant" aria-selected="true">I want to sell</button>
+          <button role="tab" id="tab-shopper" aria-controls="panel-shopper" aria-selected="false">I want to shop</button>
+        </div>
+      </div>
+
+      <div class="panels">
+        <div class="panel active" id="panel-merchant" role="tabpanel" aria-labelledby="tab-merchant">
+          <ol class="steps">
+            <li><h3>Create your account</h3><p>Sign up with your email and switch on merchant mode.</p></li>
+            <li><h3>Open your store</h3><p>Name it, pick a niche and add a cover picture.</p></li>
+            <li><h3>Add your products</h3><p>Upload photos, prices, stock and specifications.</p></li>
+            <li><h3>Fulfil and get paid</h3><p>Prepare incoming orders and watch earnings reach your wallet.</p></li>
+          </ol>
+          <a href="{% url 'account_signup' %}?next={% url 'become_merchant' %}" class="btn btn-blue magnetic">Open a store</a>
+        </div>
+        <div class="panel" id="panel-shopper" role="tabpanel" aria-labelledby="tab-shopper">
+          <ol class="steps">
+            <li><h3>Create your account</h3><p>All you need is an email and a password.</p></li>
+            <li><h3>Browse and search</h3><p>Find products across stores and save favourites to your wishlist.</p></li>
+            <li><h3>Check out once</h3><p>Items from several stores share one cart and one address.</p></li>
+            <li><h3>Track and receive</h3><p>Follow the delivery and pay cash at your door.</p></li>
+          </ol>
+          <a href="{% url 'account_signup' %}" class="btn btn-orange magnetic">Create an account</a>
+        </div>
+      </div>
+    </section>
+
+    <!-- Features -->
+    <section class="features">
+      <div class="head reveal">
+        <h2>Built for both sides of the counter</h2>
+      </div>
+
+      <div class="bento">
+        <article class="tile tile-cart reveal">
+          <div class="art art-split" aria-hidden="true">
+            <span class="node main">1 cart</span>
+            <svg viewBox="0 0 200 60" preserveAspectRatio="none"><path d="M100 0C100 35 30 20 30 60M100 0V60M100 0C100 35 170 20 170 60"/></svg>
+            <span class="node">Store A</span><span class="node">Store B</span><span class="node">Store C</span>
+          </div>
+          <h3>One cart, many stores</h3>
+          <p>You check out once. Each store gets only its own part of the order.</p>
+        </article>
+
+        <article class="tile tile-team reveal">
+          <div class="art art-team" aria-hidden="true">
+            <span>Owner</span><span>Manager</span><span>Helper</span>
+          </div>
+          <h3>Run your store as a team</h3>
+          <p>Invite people by email, give each a role, and set a salary or a percentage.</p>
+        </article>
+
+        <article class="tile tile-wallet reveal">
+          <div class="art art-wallet" aria-hidden="true"><i></i><i></i><i></i></div>
+          <h3>A wallet for your earnings</h3>
+          <p>See what each sale brought in and withdraw when you like. The platform keeps 1% of product sales.</p>
+        </article>
+
+        <article class="tile tile-search reveal">
+          <div class="art art-search" aria-hidden="true"><span id="typed"></span></div>
+          <h3>Find it fast</h3>
+          <p>Search every store at once and get a home feed shaped by what you browse.</p>
+        </article>
+      </div>
+    </section>
+
+    <!-- Closing call to action -->
+    <section class="cta reveal">
+      <div class="awning" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i></div>
+      <h2>Your shop door is one sign-up away</h2>
+      <div class="actions">
+        <a href="{% url 'account_signup' %}?next={% url 'become_merchant' %}" class="btn btn-orange magnetic">Start selling</a>
+        <a href="{% url 'account_signup' %}" class="btn btn-white magnetic">Start shopping</a>
+      </div>
+    </section>
+  </main>
+
+  <footer class="footer">
+    <strong>StoreHub</strong>
+    <nav aria-label="Footer">
+      <a href="#how" class="nav-anchor" data-role="merchant">For merchants</a>
+      <a href="#how" class="nav-anchor" data-role="shopper">For shoppers</a>
+      <a href="{% url 'account_login' %}">Log in</a>
+      <a href="{% url 'account_signup' %}">Sign up</a>
+    </nav>
+    <p>&copy; 2026 StoreHub. All rights reserved.</p>
+  </footer>
+</body>
 </html>
