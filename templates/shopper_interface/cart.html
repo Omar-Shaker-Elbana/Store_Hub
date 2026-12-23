@@ -231,6 +231,7 @@
   .summary h3{font-size:17px;margin-bottom:18px}
   .summary-row{display:flex;justify-content:space-between;font-size:14px;color:var(--muted);margin-bottom:12px}
   .summary-row span:last-child{color:var(--text);font-weight:600}
+  .delivery-hint{font-size:12.5px;color:var(--muted);margin:-6px 0 12px}
   .summary-divider{height:1px;background:var(--border);margin:14px 0}
   .summary-total{display:flex;justify-content:space-between;font-size:18px;font-weight:700;margin-bottom:20px}
   .summary-total span:last-child{color:var(--accent)}
@@ -406,9 +407,10 @@
     <div class="summary">
       <h3>Order Summary</h3>
       <div class="summary-row"><span>Subtotal</span><span id="summary-subtotal">$0.00</span></div>
-      <div class="summary-row"><span>Shipping</span><span>Calculated at checkout</span></div>
+      <div class="summary-row" id="delivery-row" data-fee="{{ delivery_fee|stringformat:'s' }}" data-free-from="{{ free_delivery_minimum|stringformat:'s' }}"><span>Delivery</span><span id="summary-delivery">&nbsp;</span></div>
+      <div class="delivery-hint" id="delivery-hint" aria-live="polite" hidden></div>
       <div class="summary-divider"></div>
-      <div class="summary-total"><span>Estimated total</span><span id="summary-total">$0.00</span></div>
+      <div class="summary-total"><span>Total</span><span id="summary-total">$0.00</span></div>
 
       <a href="{% url 'checkout' %}" class="btn-primary" id="checkout-btn">
         Proceed to Checkout
@@ -498,20 +500,32 @@ document.addEventListener('DOMContentLoaded', function () {
     return lineTotal;
   }
 
-  function recalcAllOptimistic(){
-    let grand = 0;
-    rows.forEach(row => { grand += recalcRow(row); });
-    const subtotalEl = document.getElementById('summary-subtotal');
-    const totalEl = document.getElementById('summary-total');
-    if (subtotalEl) subtotalEl.textContent = fmt(grand);
-    if (totalEl) totalEl.textContent = fmt(grand);
+  // The same rule as delivery_fee() in payments/rates.py; the figures come
+  // from the server, and its answer wins after every saved change.
+  function showTotals(subtotal, serverFee){
+    const row = document.getElementById('delivery-row');
+    if (!row) return;
+    const flat = parseFloat(row.dataset.fee);
+    const freeFrom = parseFloat(row.dataset.freeFrom);
+    const cents = Math.round(subtotal * 100);
+    const localFee = (cents <= 0 || cents >= Math.round(freeFrom * 100)) ? 0 : flat;
+    const fee = serverFee === undefined ? localFee : serverFee;
+    document.getElementById('summary-subtotal').textContent = fmt(subtotal);
+    document.getElementById('summary-delivery').textContent = fee ? fmt(fee) : (cents > 0 ? 'Free' : fmt(0));
+    document.getElementById('summary-total').textContent = fmt(subtotal + fee);
+    const hint = document.getElementById('delivery-hint');
+    hint.hidden = !fee;
+    hint.textContent = fee ? 'Add ' + fmt(freeFrom - subtotal) + ' more for free delivery.' : '';
   }
 
-  function applyServerTotals(cartSubtotal, itemCount){
-    const subtotalEl = document.getElementById('summary-subtotal');
-    const totalEl = document.getElementById('summary-total');
-    if (subtotalEl) subtotalEl.textContent = fmt(cartSubtotal);
-    if (totalEl) totalEl.textContent = fmt(cartSubtotal);
+  function recalcAllOptimistic(){
+    let grand = 0;
+    rows.forEach(row => { if (row.isConnected) grand += recalcRow(row); });
+    showTotals(grand);
+  }
+
+  function applyServerTotals(cartSubtotal, itemCount, deliveryFee){
+    showTotals(cartSubtotal, deliveryFee);
     const countEl = document.querySelector('.page-head .count');
     if (countEl) countEl.textContent = itemCount + (itemCount === 1 ? ' item' : ' items');
   }
@@ -560,7 +574,7 @@ document.addEventListener('DOMContentLoaded', function () {
           row.classList.remove('saving');
           if (data.success){
             if (subtotalEl) subtotalEl.textContent = fmt(data.line_subtotal);
-            applyServerTotals(data.cart_subtotal, data.item_count);
+            applyServerTotals(data.cart_subtotal, data.item_count, data.delivery_fee);
           } else {
             showToast(data.error || 'Could not update quantity.', true);
             if (data.max_quantity !== undefined){
@@ -627,7 +641,7 @@ document.addEventListener('DOMContentLoaded', function () {
             if (data.success){
               setTimeout(() => {
                 row.remove();
-                applyServerTotals(data.cart_subtotal, data.item_count);
+                applyServerTotals(data.cart_subtotal, data.item_count, data.delivery_fee);
                 if (data.item_count === 0){
                   window.location.reload();
                 }

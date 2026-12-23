@@ -57,7 +57,7 @@ from . import services
 
 from payments.models import Account, LedgerEntry
 from payments.services import user_account, wallet_balance
-from payments.rates import shipping_fee
+from payments.rates import DELIVERY_FEE
 
 from . import services
 from .models import (
@@ -684,7 +684,7 @@ class CreateDropoffMissionTests(DeliveryTestCase):
         self.assertIsNone(mission.store_order)
         self.assertEqual(mission.fee, DROPOFF_FEE)
         # products (2 x 100) + delivery & handling for a two-store order
-        self.assertEqual(mission.cod_amount, Decimal("200.00") + shipping_fee(2))
+        self.assertEqual(mission.cod_amount, Decimal("200.00") + DELIVERY_FEE)
         self.assertEqual(mission.pickup_address, self.warehouse.address)
         self.assertEqual(mission.dropoff_address, order.shipping_address)
         self.assertEqual(mission.dropoff_contact, "shopper")
@@ -695,7 +695,7 @@ class CreateDropoffMissionTests(DeliveryTestCase):
         StoreOrder.objects.filter(pk=so2.pk).update(status="Cancelled")
         mission, _ = services.create_dropoff_mission(order)
         # only the live store's products, and the fee for one store, not two
-        self.assertEqual(mission.cod_amount, Decimal("100.00") + shipping_fee(1))
+        self.assertEqual(mission.cod_amount, Decimal("100.00") + DELIVERY_FEE)
         self.assertEqual([i["product"] for i in mission.items_snapshot], ["Item 1"])
 
     def test_no_cod_when_not_cash(self):
@@ -706,9 +706,11 @@ class CreateDropoffMissionTests(DeliveryTestCase):
     def test_null_subtotal_is_treated_as_zero(self):
         order, [so] = self.order_with_stores(1)
         StoreOrder.objects.filter(pk=so.pk).update(subtotal=None)
+        order.delivery_fee = DELIVERY_FEE  # agreed at checkout
+        order.save(update_fields=["delivery_fee"])
         mission, _ = services.create_dropoff_mission(order)
-        # no product money, but the delivery & handling fee is still collected
-        self.assertEqual(mission.cod_amount, shipping_fee(1))
+        # no product money, but the agreed delivery fee is still collected
+        self.assertEqual(mission.cod_amount, DELIVERY_FEE)
 
     def test_contact_prefers_full_name_over_username(self):
         self.shopper.first_name, self.shopper.last_name = "Sara", "Ali"
@@ -906,7 +908,7 @@ class StoreOrderSignalTests(DeliveryTestCase):
         self.assertFalse(DeliveryMission.objects.filter(kind="dropoff").exists())
         self.pack(order)
         dropoff = DeliveryMission.objects.get(order=order, kind="dropoff")
-        self.assertEqual(dropoff.cod_amount, so1.subtotal + shipping_fee(1))
+        self.assertEqual(dropoff.cod_amount, so1.subtotal + DELIVERY_FEE)
         self.assertEqual([i["product"] for i in dropoff.items_snapshot], ["Item 1"])
 
     def test_cancelling_the_only_store_order_cancels_the_order(self):
@@ -1429,7 +1431,7 @@ class MultiStoreOrderFlowTests(DeliveryTestCase):
         self.assertEqual(order.status, "At Warehouse")
         self.assertEqual(WarehouseTask.objects.get(order=order).status, "completed")
         dropoff = DeliveryMission.objects.get(order=order, kind="dropoff")
-        self.assertEqual(dropoff.cod_amount, Decimal("200.00") + shipping_fee(2))
+        self.assertEqual(dropoff.cod_amount, Decimal("200.00") + DELIVERY_FEE)
         self.assertEqual(dropoff.item_count, 4)
 
         # A courier takes the whole order out and hands it over.
@@ -2134,7 +2136,7 @@ class KnownBugTests(DeliveryTestCase):
         that will not be delivered. (Reachable via admin: the merchant form
         forbids cancelling past Processing.)"""
         order, [so1, so2], dropoff = self.order_at_warehouse(2)
-        self.assertEqual(dropoff.cod_amount, Decimal("200.00") + shipping_fee(2))
+        self.assertEqual(dropoff.cod_amount, Decimal("200.00") + DELIVERY_FEE)
 
         so2.refresh_from_db()
         so2.status = "Cancelled"
@@ -2147,7 +2149,7 @@ class KnownBugTests(DeliveryTestCase):
         )
         self.assertIsNotNone(live)
         # products and the delivery fee both shrink to the one remaining store
-        self.assertEqual(live.cod_amount, so1.subtotal + shipping_fee(1))
+        self.assertEqual(live.cod_amount, so1.subtotal + DELIVERY_FEE)
         self.assertEqual([i["product"] for i in live.items_snapshot], ["Item 1"])
 
  

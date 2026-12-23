@@ -5,6 +5,8 @@ from django.db.models import F
 from django.http import JsonResponse
 from django.shortcuts import redirect, render
 
+from payments.rates import (DELIVERY_FEE, FREE_DELIVERY_MINIMUM, delivery_fee)
+from payments.rates import (DELIVERY_FEE, FREE_DELIVERY_MINIMUM, delivery_fee)
 from products.models import Product
 from .search import search_catalog
 from shopper_interface.recommendations import (get_frequently_bought_together,
@@ -177,6 +179,7 @@ def update_cart_item(request, item_id):
         "quantity": quantity,
         "line_subtotal": float(line_subtotal),
         "cart_subtotal": float(cart_subtotal),
+        "delivery_fee": float(delivery_fee(cart_subtotal)),
         "item_count": item_count,
     })
 
@@ -200,6 +203,7 @@ def remove_cart_item(request, item_id):
     return JsonResponse({
         "success": True,
         "cart_subtotal": float(cart_subtotal),
+        "delivery_fee": float(delivery_fee(cart_subtotal)),
         "item_count": item_count,
     })
 
@@ -265,7 +269,13 @@ def Cart_view(request):
             break
 
     form = forms.CartItemForm()
-    context = {"items": items, "form": form, "suggestions": suggestions[:6]}
+    context = {
+        "items": items,
+        "form": form,
+        "suggestions": suggestions[:6],
+        "delivery_fee": DELIVERY_FEE,
+        "free_delivery_minimum": FREE_DELIVERY_MINIMUM,
+    }
     return render(request, "shopper_interface/cart.html", context)
 
 

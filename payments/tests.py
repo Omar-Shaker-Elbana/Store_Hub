@@ -30,11 +30,15 @@ from . import services
 from .models import Account, LedgerEntry, OrderSettlement, PayrollRun
 from .rates import (
     COURIER_TRIP_FEE,
+    DELIVERY_FEE,
+    FREE_DELIVERY_MINIMUM,
     PLATFORM_FEE_RATE,
     WAREHOUSE_PACK_FEE,
+    delivery_fee,
+    free_delivery_gap,
     money,
+    percent,
     platform_fee,
-    shipping_fee,
 )
 
 FAST_HASHER = ["django.contrib.auth.hashers.MD5PasswordHasher"]
@@ -71,35 +75,46 @@ def first_of_next_month_plus(days=5):
 
 class RatesTests(SimpleTestCase):
     def test_the_agreed_numbers(self):
-        self.assertEqual(PLATFORM_FEE_RATE, D("0.01"))
+        self.assertEqual(PLATFORM_FEE_RATE, D("0.10"))
+        self.assertEqual(DELIVERY_FEE, D("30.00"))
+        self.assertEqual(FREE_DELIVERY_MINIMUM, D("500.00"))
         self.assertEqual(COURIER_TRIP_FEE, D("20.00"))
         self.assertEqual(WAREHOUSE_PACK_FEE, D("10.00"))
 
-    def test_platform_fee_is_one_percent(self):
-        self.assertEqual(platform_fee(D("100.00")), D("1.00"))
-        self.assertEqual(platform_fee(D("2500")), D("25.00"))
+    def test_commission_is_ten_percent_unless_a_sale_has_its_own_rate(self):
+        self.assertEqual(platform_fee(D("100.00")), D("10.00"))
+        self.assertEqual(platform_fee(D("2500")), D("250.00"))
         self.assertEqual(platform_fee(0), D("0.00"))
+        self.assertEqual(platform_fee(D("100.00"), D("0.01")), D("1.00"))
+        self.assertEqual(platform_fee(D("100.00"), D("0")), D("0.00"))
 
-    def test_platform_fee_rounds_half_up_to_cents(self):
-        self.assertEqual(platform_fee(D("0.50")), D("0.01"))  # 0.005 -> 0.01
-        self.assertEqual(platform_fee(D("49.99")), D("0.50"))  # 0.4999 -> 0.50
-        self.assertEqual(platform_fee(D("0.49")), D("0.00"))
+    def test_commission_rounds_half_up_to_cents(self):
+        self.assertEqual(platform_fee(D("0.05")), D("0.01"))  # 0.005 -> 0.01
+        self.assertEqual(platform_fee(D("49.99")), D("5.00"))
+        self.assertEqual(platform_fee(D("0.04")), D("0.00"))
+
+    def test_percent_is_readable(self):
+        self.assertEqual(percent(D("0.1000")), "10")
+        self.assertEqual(percent(D("0.0100")), "1")
+        self.assertEqual(percent(D("0.125")), "12.5")
 
     def test_money_rounds_half_up(self):
         self.assertEqual(money("1.005"), D("1.01"))
         self.assertEqual(money("1.004"), D("1.00"))
 
-    def test_shipping_fee_is_exactly_the_logistics_cost(self):
-        # one pickup per store + one dropoff trip + one packing fee
-        for stores in (1, 2, 3, 5):
-            cost = COURIER_TRIP_FEE * stores + COURIER_TRIP_FEE + WAREHOUSE_PACK_FEE
-            self.assertEqual(shipping_fee(stores), cost)
-        self.assertEqual(shipping_fee(1), D("50.00"))
-        self.assertEqual(shipping_fee(2), D("70.00"))
+    def test_delivery_is_a_flat_fee_below_the_minimum_and_free_from_it(self):
+        for subtotal in ("0.01", "12.00", "499.99"):
+            self.assertEqual(delivery_fee(D(subtotal)), D("30.00"))
+        for subtotal in ("500.00", "500.01", "9000"):
+            self.assertEqual(delivery_fee(D(subtotal)), D("0.00"))
 
-    def test_shipping_fee_of_nothing_is_zero(self):
-        self.assertEqual(shipping_fee(0), D("0.00"))
-        self.assertEqual(shipping_fee(None), D("0.00"))
+    def test_delivery_of_nothing_is_zero(self):
+        self.assertEqual(delivery_fee(0), D("0.00"))
+        self.assertEqual(delivery_fee(None), D("0.00"))
+
+    def test_free_delivery_gap(self):
+        self.assertEqual(free_delivery_gap(D("12.00")), D("488.00"))
+        self.assertEqual(free_delivery_gap(D("600.00")), D("0.00"))
 
 
 # ===========================================================================
@@ -331,28 +346,28 @@ class SettleOrderTests(DeliveryTestCase):
         self.assertFalse(OrderSettlement.objects.exists())
         self.assertEqual(Account.objects.filter(kind="store").count(), 0)
 
-    def test_one_percent_goes_to_the_platform_and_the_rest_to_the_store(self):
+    def test_commission_goes_to_the_platform_and_the_rest_to_the_store(self):
         order, [so] = self.order_with_stores(1)  # 2 x $50 = $100
         self.deliver_everything(order, [so])
         settlement = OrderSettlement.objects.get(order=order)
         self.assertEqual(settlement.gross_sales, D("100.00"))
-        self.assertEqual(settlement.platform_fee, D("1.00"))
-        self.assertEqual(settlement.shipping_fee, D("50.00"))
+        self.assertEqual(settlement.platform_fee, D("10.00"))
+        self.assertEqual(settlement.shipping_fee, D("30.00"))
         treasury = Account.objects.get(store=so.store)
-        self.assertEqual(treasury.balance, D("99.00"))
+        self.assertEqual(treasury.balance, D("90.00"))
         fee_entry = LedgerEntry.objects.get(account__kind="platform", kind="platform_fee")
-        self.assertEqual(fee_entry.amount, D("1.00"))
+        self.assertEqual(fee_entry.amount, D("10.00"))
         self.assertEqual(fee_entry.order_id, order.pk)
 
-    def test_multi_store_order_takes_one_percent_from_each_store(self):
+    def test_multi_store_order_takes_commission_from_each_store(self):
         order, sos = self.order_with_stores(2)
         self.deliver_everything(order, sos)
         settlement = OrderSettlement.objects.get(order=order)
         self.assertEqual(settlement.gross_sales, D("200.00"))
-        self.assertEqual(settlement.platform_fee, D("2.00"))
-        self.assertEqual(settlement.shipping_fee, shipping_fee(2))
+        self.assertEqual(settlement.platform_fee, D("20.00"))
+        self.assertEqual(settlement.shipping_fee, DELIVERY_FEE)  # one fee, not per store
         for so in sos:
-            self.assertEqual(Account.objects.get(store=so.store).balance, D("99.00"))
+            self.assertEqual(Account.objects.get(store=so.store).balance, D("90.00"))
 
     def test_settling_twice_changes_nothing(self):
         order, [so] = self.order_with_stores(1)
@@ -378,11 +393,11 @@ class SettleOrderTests(DeliveryTestCase):
             status="finished", deadline=timezone.now() + timedelta(hours=1),
         )
         self.deliver_everything(order, [so])
-        # 10% of the $99.00 left after the platform's 1%
-        self.assertEqual(services.wallet_balance(helper), D("9.90"))
-        self.assertEqual(Account.objects.get(store=so.store).balance, D("89.10"))
+        # 10% of the $90.00 left after the platform's commission
+        self.assertEqual(services.wallet_balance(helper), D("9.00"))
+        self.assertEqual(Account.objects.get(store=so.store).balance, D("81.00"))
         claim.refresh_from_db()
-        self.assertEqual(claim.wage_earned, D("9.90"))
+        self.assertEqual(claim.wage_earned, D("9.00"))
         entry = LedgerEntry.objects.get(account__user=helper)
         self.assertEqual((entry.kind, entry.store_id), ("commission", so.store_id))
 
@@ -396,7 +411,7 @@ class SettleOrderTests(DeliveryTestCase):
         )
         self.deliver_everything(order, [so])
         self.assertEqual(services.wallet_balance(helper), D("0.00"))
-        self.assertEqual(Account.objects.get(store=so.store).balance, D("99.00"))
+        self.assertEqual(Account.objects.get(store=so.store).balance, D("90.00"))
 
     def test_released_and_expired_claims_earn_no_commission(self):
         order, [so] = self.order_with_stores(1)
@@ -419,7 +434,7 @@ class SettleOrderTests(DeliveryTestCase):
             status="finished", deadline=timezone.now() + timedelta(hours=1),
         )
         self.deliver_everything(order, [so])
-        self.assertEqual(services.wallet_balance(helper), D("99.00"))
+        self.assertEqual(services.wallet_balance(helper), D("90.00"))
         self.assertEqual(Account.objects.get(store=so.store).balance, D("0.00"))
 
     def test_commission_rounds_to_cents(self):
@@ -431,7 +446,24 @@ class SettleOrderTests(DeliveryTestCase):
             status="finished", deadline=timezone.now() + timedelta(hours=1),
         )
         self.deliver_everything(order, [so])
-        self.assertEqual(services.wallet_balance(helper), D("33.00"))  # 99 * 33.33% = 32.9967 -> 33.00
+        self.assertEqual(services.wallet_balance(helper), D("30.00"))  # 90 * 33.33% = 29.997 -> 30.00
+
+    def test_a_sale_settles_at_the_rate_it_was_made_at(self):
+        order, [so] = self.order_with_stores(1)
+        so.commission_rate = D("0.01")  # the helpers re-save this instance
+        so.save(update_fields=["commission_rate"])
+        self.deliver_everything(order, [so])
+        self.assertEqual(OrderSettlement.objects.get(order=order).platform_fee, D("1.00"))
+        self.assertEqual(Account.objects.get(store=so.store).balance, D("99.00"))
+
+    def test_free_delivery_posts_no_fee(self):
+        order = self.new_order()
+        so = self.add_store_order(order, price=D("250.00"), qty=2)
+        order.delivery_fee = D("0.00")
+        order.save(update_fields=["delivery_fee"])
+        self.deliver_everything(order, [so])
+        self.assertEqual(OrderSettlement.objects.get(order=order).shipping_fee, D("0.00"))
+        self.assertFalse(LedgerEntry.objects.filter(kind="shipping_fee").exists())
 
     def test_a_cancelled_store_order_is_not_charged(self):
         order, [so1, so2] = self.order_with_stores(2)
@@ -439,12 +471,12 @@ class SettleOrderTests(DeliveryTestCase):
         self.deliver_everything(order, [so1])
         settlement = OrderSettlement.objects.get(order=order)
         self.assertEqual(settlement.gross_sales, D("100.00"))
-        self.assertEqual(settlement.shipping_fee, shipping_fee(1))
+        self.assertEqual(settlement.shipping_fee, DELIVERY_FEE)
         self.assertFalse(Account.objects.filter(store=so2.store).exists())
 
 
 # ===========================================================================
-# 6. The big guarantees: conservation and platform solvency
+# 6. The big guarantees: conservation and the platform's balance
 # ===========================================================================
 
 
@@ -474,20 +506,22 @@ class MoneyIntegrityTests(DeliveryTestCase):
         order, dropoff = self.run_order(2, commission=D("12.50"))
         self.assertEqual(self.total_in_system(), dropoff.cod_amount)
 
-    def test_the_platform_ends_with_exactly_its_one_percent(self):
-        order, dropoff = self.run_order(1)
+    def test_a_small_order_costs_the_platform_the_delivery_shortfall(self):
+        order, dropoff = self.run_order(1)  # $100: +10 commission +30 fee -50 costs
         platform = services.platform_account()
         platform.refresh_from_db()
-        self.assertEqual(platform.balance, D("1.00"))
+        self.assertEqual(platform.balance, D("-10.00"))
 
-    def test_many_orders_never_leave_the_platform_negative(self):
-        # varied sizes, store counts and prices, including awkward rounding
+    def test_platform_balance_is_commission_plus_fees_minus_logistics(self):
+        # varied sizes, store counts and prices, including free delivery
         shapes = [(1, D("50.00"), 2), (2, D("19.99"), 3), (3, D("7.33"), 1), (1, D("1.00"), 1), (2, D("333.33"), 4)]
-        expected_fees = D("0.00")
+        expected = D("0.00")
         for stores, price, qty in shapes:
             order = self.new_order()
             sos = [self.add_store_order(order, price=price, qty=qty, product_name=f"p{i}") for i in range(stores)]
-            expected_fees += sum(platform_fee(price * qty) for _ in sos)
+            expected += sum(platform_fee(price * qty) for _ in sos)
+            expected += delivery_fee(price * qty * stores)
+            expected -= COURIER_TRIP_FEE * (stores + 1) + WAREHOUSE_PACK_FEE
             for so in sos:
                 self.deliver_pickup(so)
             self.pack(order)
@@ -495,30 +529,30 @@ class MoneyIntegrityTests(DeliveryTestCase):
             claim = self.claim(dropoff, self.courier2)
             self.pick_up(claim, self.courier2)
             self.complete(claim, self.courier2)
-            platform = services.platform_account()
-            platform.refresh_from_db()
-            self.assertGreaterEqual(platform.balance, 0)  # after EVERY delivered order
         platform = services.platform_account()
         platform.refresh_from_db()
-        self.assertEqual(platform.balance, expected_fees)
+        self.assertEqual(platform.balance, expected)
         self.assertEqual(OrderSettlement.objects.count(), len(shapes))
 
-    def test_platform_only_dips_while_an_order_is_in_transit_and_recovers(self):
+    def test_platform_summary_while_in_transit_and_after_delivery(self):
         order, [so] = self.order_with_stores(1)
+        order.delivery_fee = DELIVERY_FEE
+        order.save(update_fields=["delivery_fee"])
         self.deliver_pickup(so)
         self.pack(order)
         dropoff = DeliveryMission.objects.get(order=order, kind="dropoff")
         summary = services.platform_summary()
         self.assertEqual(summary["balance"], D("-30.00"))  # pickup $20 + packing $10 advanced
         self.assertEqual(summary["in_flight"], D("30.00"))
-        self.assertEqual(summary["balance_after_in_flight"], D("0.00"))
+        self.assertEqual(summary["expected_from_in_flight"], D("40.00"))  # $30 fee + $10 commission
 
         claim = self.claim(dropoff, self.courier2)
         self.pick_up(claim, self.courier2)
         self.complete(claim, self.courier2)
         summary = services.platform_summary()
-        self.assertEqual(summary["balance"], D("1.00"))
+        self.assertEqual(summary["balance"], D("-10.00"))
         self.assertEqual(summary["in_flight"], D("0.00"))
+        self.assertEqual(summary["expected_from_in_flight"], D("0.00"))
 
     def test_withdrawing_never_changes_what_the_platform_holds(self):
         self.run_order(1)
@@ -529,12 +563,12 @@ class MoneyIntegrityTests(DeliveryTestCase):
     def test_platform_summary_numbers(self):
         self.run_order(1)
         summary = services.platform_summary()
-        self.assertEqual(summary["fees_total"], D("1.00"))
-        self.assertEqual(summary["fees_month"], D("1.00"))
-        self.assertEqual(summary["shipping_total"], D("50.00"))
+        self.assertEqual(summary["fees_total"], D("10.00"))
+        self.assertEqual(summary["fees_month"], D("10.00"))
+        self.assertEqual(summary["shipping_total"], D("30.00"))
         self.assertEqual(summary["courier_total"], D("40.00"))
         self.assertEqual(summary["packing_total"], D("10.00"))
-        self.assertEqual(summary["month_net"], D("1.00"))
+        self.assertEqual(summary["month_net"], D("-10.00"))
         self.assertEqual(summary["orders_settled"], 1)
 
     def test_warehouse_worker_payouts_report(self):
@@ -930,7 +964,7 @@ class PlatformViewTests(TestCase):
 
 
 class PlatformPageWithOrdersTests(DeliveryTestCase):
-    def test_superuser_sees_the_one_percent_per_order_and_worker_payouts(self):
+    def test_superuser_sees_commission_per_order_and_worker_payouts(self):
         order, [so] = self.order_with_stores(1)
         self.deliver_pickup(so)
         self.pack(order)
@@ -941,12 +975,12 @@ class PlatformPageWithOrdersTests(DeliveryTestCase):
 
         self.client.force_login(make_user("root", is_staff=True, is_superuser=True))
         response = self.client.get(reverse("payments:platform"))
-        self.assertEqual(response.context["summary"]["fees_total"], D("1.00"))
-        self.assertEqual(response.context["summary"]["balance"], D("1.00"))
+        self.assertEqual(response.context["summary"]["fees_total"], D("10.00"))
+        self.assertEqual(response.context["summary"]["balance"], D("-10.00"))
         self.assertEqual([x.order_id for x in response.context["settlements"]], [order.pk])
         self.assertContains(response, f"#{order.pk}")
         self.assertContains(response, "wh-staff")  # the warehouse worker who was paid
-        self.assertContains(response, "+$1.00")  # the 1% fee on that order
+        self.assertContains(response, "+$10.00")  # the commission on that order
 
     def test_in_transit_orders_explain_the_temporary_dip(self):
         order, [so] = self.order_with_stores(1)
@@ -1013,33 +1047,68 @@ class CheckoutFeeTests(TestCase):
         self.cart.total_price = (self.cart.total_price or D("0")) + D(price) * qty
         self.cart.save()
 
-    def test_one_store_checkout_shows_the_fee_and_total(self):
-        self.add(make_store())
-        response = self.client.get(reverse("checkout"))
-        self.assertEqual(response.context["shipping_fee"], shipping_fee(1))
-        self.assertEqual(response.context["total"], D("100.00") + shipping_fee(1))
-        self.assertContains(response, "Delivery &amp; handling")
-        self.assertNotContains(response, "Free")
-
-    def test_fee_grows_with_the_number_of_stores_not_items(self):
-        store_a, store_b = make_store(), make_store()
-        self.add(store_a)
-        self.add(store_a, qty=3)
-        self.add(store_b)
-        response = self.client.get(reverse("checkout"))
-        self.assertEqual(response.context["shipping_fee"], shipping_fee(2))
-
-    def test_placing_the_order_stores_products_plus_fee(self):
-        store_a, store_b = make_store(), make_store()
-        self.add(store_a)
-        self.add(store_b, price="50.00")
-        response = self.client.post(
+    def place(self):
+        self.client.post(
             reverse("place_order"), {"shipping_address": "1 Nile St, Cairo", "payment_type": "cash"}
         )
-        self.assertEqual(response.status_code, 302)
-        order = Order.objects.get()
-        self.assertEqual(order.total_price, D("150.00") + shipping_fee(2))
-        self.assertEqual(order.store_orders.count(), 2)
+        return Order.objects.get()
+
+    def test_checkout_shows_the_flat_fee_total_and_free_delivery_gap(self):
+        self.add(make_store())
+        response = self.client.get(reverse("checkout"))
+        self.assertEqual(response.context["shipping_fee"], DELIVERY_FEE)
+        self.assertEqual(response.context["total"], D("100.00") + DELIVERY_FEE)
+        self.assertContains(response, "Add $400.00 more for free delivery.")
+
+    def test_fee_does_not_grow_with_the_number_of_stores(self):
+        self.add(make_store())
+        self.add(make_store())
+        self.add(make_store())
+        response = self.client.get(reverse("checkout"))
+        self.assertEqual(response.context["shipping_fee"], DELIVERY_FEE)
+
+    def test_delivery_is_free_from_the_minimum(self):
+        self.add(make_store(), price="250.00", qty=2)
+        response = self.client.get(reverse("checkout"))
+        self.assertEqual(response.context["total"], D("500.00"))
+        self.assertContains(response, "<span>Free</span>")
+        self.assertNotContains(response, "more for free delivery")
+        order = self.place()
+        self.assertEqual((order.delivery_fee, order.total_price), (D("0.00"), D("500.00")))
+
+    def test_placing_the_order_stores_products_plus_fee_and_the_rate(self):
+        self.add(make_store())
+        self.add(make_store(), price="50.00")
+        order = self.place()
+        self.assertEqual(order.delivery_fee, DELIVERY_FEE)
+        self.assertEqual(order.total_price, D("150.00") + DELIVERY_FEE)
+        self.assertEqual({so.commission_rate for so in order.store_orders.all()}, {PLATFORM_FEE_RATE})
+
+    def test_a_stale_cart_total_does_not_decide_the_fee(self):
+        self.add(make_store())
+        self.cart.total_price = D("900.00")
+        self.cart.save()
+        order = self.place()
+        self.assertEqual(order.total_price, D("100.00") + DELIVERY_FEE)
+
+    def test_free_delivery_stays_free_if_a_store_is_cancelled(self):
+        from delivery import services as delivery_services
+
+        self.add(make_store(), price="400.00")
+        self.add(make_store(), price="100.00")
+        order = self.place()
+        order.store_orders.filter(subtotal=D("100.00")).update(status="Cancelled")
+        live = list(order.store_orders.exclude(status="Cancelled"))
+        self.assertEqual(delivery_services._cod_total(order, live), D("400.00"))
+
+    def test_cart_page_and_its_updates_use_the_same_fee(self):
+        self.add(make_store())
+        page = self.client.get(reverse("shopper_interface:cart"))
+        self.assertContains(page, 'data-fee="30.00" data-free-from="500.00"')
+        item = CartItem.objects.get()
+        url = reverse("shopper_interface:update_cart_item", args=[item.pk])
+        self.assertEqual(self.client.post(url, {"quantity": 2}).json()["delivery_fee"], 30.0)
+        self.assertEqual(self.client.post(url, {"quantity": 5}).json()["delivery_fee"], 0.0)
 
     def test_the_courier_will_be_asked_for_exactly_what_checkout_showed(self):
         self.add(make_store())

@@ -7,7 +7,7 @@ from django.shortcuts import get_object_or_404, redirect, render
 from delivery.services import cod_block_message
 from merchant_interface.models import Membership, Store
 from notifications.models import Notification
-from payments.rates import shipping_fee
+from payments.rates import delivery_fee, free_delivery_gap
 from products.models import Product
 from shopper_interface.models import Cart, CartItem
 
@@ -125,10 +125,8 @@ def checkout_view(request):
 
     order_form = forms.OrderForm()
 
-    # The shopper pays a delivery & handling fee that covers the courier
-    # trips and packing this order will cost (see payments/rates.py).
-    store_count = len({item.product.store_id for item in items if item.product})
-    delivery_fee = shipping_fee(store_count)
+    # Flat delivery fee, free above a minimum (see payments/rates.py).
+    fee = delivery_fee(subtotal)
 
     return render(
         request,
@@ -136,8 +134,9 @@ def checkout_view(request):
         {
             "items": items,
             "subtotal": subtotal,
-            "shipping_fee": delivery_fee,
-            "total": subtotal + delivery_fee,
+            "shipping_fee": fee,
+            "free_delivery_gap": free_delivery_gap(subtotal),
+            "total": subtotal + fee,
             "order_form": order_form,
             "cod_blocked": cod_block_message(request.user),
         },
@@ -189,13 +188,20 @@ def Place_Order_View(request):
             )
             return redirect("shopper_interface:cart")
 
-    # Same fee the checkout page showed: one pickup trip per store, one
-    # drop-off trip and one packing fee.
-    delivery_fee = shipping_fee(len({locked_products[item.product_id].store_id for item in items}))
+    # Priced from the same current prices the order lines are saved with (not
+    # the cart's cached total), so the fee and the cash collected always agree.
+    subtotal = sum(
+        (locked_products[item.product_id].discounted_price
+         or locked_products[item.product_id].selling_price
+         or 0) * item.quantity
+        for item in items
+    )
+    fee = delivery_fee(subtotal)
 
     current_order = Order.objects.create(
         user=request.user,
-        total_price=current_cart.total_price + delivery_fee,
+        total_price=subtotal + fee,
+        delivery_fee=fee,
         **order_form.cleaned_data,
     )
 

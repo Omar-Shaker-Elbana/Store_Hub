@@ -485,14 +485,27 @@ class AcceptedReturnTests(ReturnsTestCase):
         treasury_before = bal(self.treasury(so.store))
         platform_before = bal(self.platform())
         self.accept(ret)
-        # store hands back its 99%, the platform hands back its 1%
-        self.assertEqual(bal(self.treasury(so.store)) - treasury_before, Decimal("-49.50"))
+        # store hands back its 90%, the platform hands back its 10%
+        self.assertEqual(bal(self.treasury(so.store)) - treasury_before, Decimal("-45.00"))
         # platform also paid the 0.50 inspection fee (1 item)
         self.assertEqual(
-            bal(self.platform()) - platform_before, Decimal("-0.50") + Decimal("-0.50")
+            bal(self.platform()) - platform_before, Decimal("-5.00") + Decimal("-0.50")
         )
         entries = LedgerEntry.objects.filter(kind="return_refund", ref=f"return:{ret.pk}")
         self.assertEqual(sum(e.amount for e in entries), Decimal("0.00"))
+
+    def test_a_sale_made_at_one_percent_is_reversed_at_one_percent(self):
+        order, so, item = self.delivered(qty=2, price=Decimal("50.00"))
+        # sold before the commission changed
+        LedgerEntry.objects.filter(order_id=order.pk).filter(kind__in=("platform_fee", "sale")).delete()
+        StoreOrder.objects.filter(pk=so.pk).update(commission_rate=Decimal("0.01"))
+        Account.objects.filter(pk=self.treasury(so.store).pk).update(balance=Decimal("99.00"))
+        ret = self.file(item, 1)
+        self.carry_to_store(ret)
+        treasury_before = bal(self.treasury(so.store))
+        self.accept(ret)
+        self.assertEqual(bal(self.treasury(so.store)) - treasury_before, Decimal("-49.50"))
+        self.assertEqual(payments.wallet_balance(self.shopper), Decimal("50.00"))
 
     def test_partial_quantity_refunds_only_those_units(self):
         ret, item, _ = self.received(qty=3, ret_qty=2, price=Decimal("10.00"))
@@ -502,7 +515,7 @@ class AcceptedReturnTests(ReturnsTestCase):
     def test_shipping_fee_is_not_refunded(self):
         ret, item, so = self.received(qty=1, ret_qty=1, price=Decimal("50.00"))
         self.accept(ret)
-        # paid 50 + delivery & handling; only the 50 comes back
+        # paid 50 + delivery; only the 50 comes back
         self.assertEqual(payments.wallet_balance(self.shopper), Decimal("50.00"))
 
     def test_item_goes_back_in_stock(self):

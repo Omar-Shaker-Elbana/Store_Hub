@@ -2,6 +2,7 @@ from django.conf import settings
 from django.db import models
 
 from merchant_interface.models import Store
+from payments.rates import default_commission_rate, percent
 from products.models import Product
 
 User = settings.AUTH_USER_MODEL
@@ -36,6 +37,11 @@ class Order(models.Model):
     delivered_at = models.DateTimeField(null=True, blank=True)
     cancelled_at = models.DateTimeField(null=True, blank=True)
     total_price = models.DecimalField(
+        max_digits=10, decimal_places=2, null=True, blank=True
+    )
+    # Agreed at checkout and never recalculated, so a later cancellation can't
+    # change what the shopper was promised.
+    delivery_fee = models.DecimalField(
         max_digits=10, decimal_places=2, null=True, blank=True
     )
     shipping_address = models.CharField(max_length=255, null=True, blank=True)
@@ -93,6 +99,11 @@ class StoreOrder(models.Model):
     subtotal = models.DecimalField(
         max_digits=10, decimal_places=2, null=True, blank=True
     )
+    # The platform's commission rate when this was sold. Settlement and refunds
+    # both use it, so a sale is always reversed at the rate it was made at.
+    commission_rate = models.DecimalField(
+        max_digits=5, decimal_places=4, default=default_commission_rate
+    )
 
     class Meta:
         ordering = ["-order__created_at"]
@@ -101,6 +112,10 @@ class StoreOrder(models.Model):
                 fields=["order", "store"], name="unique_store_per_order"
             )
         ]
+
+    @property
+    def commission_percent(self):
+        return percent(self.commission_rate)
 
     def __str__(self):
         return f"{self.store} portion of Order #{self.order_id} — {self.status}"

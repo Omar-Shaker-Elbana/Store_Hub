@@ -11,6 +11,7 @@ from merchant_interface.models import Membership, Store
 from orders.models import StoreOrder
 from payments import services as payments_services
 from payments.models import Account, LedgerEntry, PayrollRun
+from payments.rates import PLATFORM_FEE_RATE, percent
 
 from . import services
 from .models import OrderClaim
@@ -189,6 +190,7 @@ def store_overview(request, store_id):
         "staff_wallets": staff_wallets,
         "treasury_balance": funds["balance"],
         "funds": funds,
+        "commission_percent": percent(PLATFORM_FEE_RATE),
         "incoming_parcels": incoming_failed_returns(store),
         "payroll_runs": PayrollRun.objects.filter(store=store)[:6],
         "now": timezone.now(),

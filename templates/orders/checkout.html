@@ -114,6 +114,7 @@
 
   .summary-row{display:flex;justify-content:space-between;font-size:14px;color:var(--muted);margin-bottom:12px}
   .summary-row span:last-child{color:var(--text);font-weight:600}
+  .delivery-hint{font-size:12.5px;color:var(--muted);margin:-6px 0 12px}
   .summary-divider{height:1px;background:var(--border);margin:14px 0}
   .summary-total{display:flex;justify-content:space-between;font-size:18px;font-weight:700;margin-bottom:20px}
   .summary-total span:last-child{color:var(--accent)}
@@ -225,7 +226,8 @@
 
       <div class="summary-divider"></div>
       <div class="summary-row"><span>Subtotal</span><span>${{ subtotal|floatformat:2 }}</span></div>
-      <div class="summary-row"><span>Delivery &amp; handling</span><span>${{ shipping_fee|floatformat:2 }}</span></div>
+      <div class="summary-row"><span>Delivery</span><span>{% if shipping_fee %}${{ shipping_fee|floatformat:2 }}{% else %}Free{% endif %}</span></div>
+      {% if shipping_fee %}<div class="delivery-hint">Add ${{ free_delivery_gap|floatformat:2 }} more for free delivery.</div>{% endif %}
       <div class="summary-divider"></div>
       <div class="summary-total"><span>Total</span><span>${{ total|floatformat:2 }}</span></div>
 

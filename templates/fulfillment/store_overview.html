@@ -395,7 +395,7 @@
     <div class="sidebar">
       <div class="card">
         <h3>Store treasury</h3>
-        <p class="subtext">Sales after the 1% platform fee and staff commissions. Money is held while it can still be refunded, then paid out monthly: salaries first, then owner profit shares.</p>
+        <p class="subtext">Sales after the platform commission ({{ commission_percent }}%) and staff commissions. Money is held while it can still be refunded, then paid out monthly: salaries first, then owner profit shares.</p>
         <div class="wallet-amount" style="font-size:28px;font-weight:800;font-family:'Poppins',sans-serif;margin-bottom:10px">${{ treasury_balance|floatformat:2 }}</div>
         <div style="margin-bottom:10px;font-size:13.5px">
           <div>Held for returns: <strong>${{ funds.held|floatformat:2 }}</strong></div>

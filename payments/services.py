@@ -20,12 +20,16 @@ from returns.models import RETURN_WINDOW_DAYS, ReturnRequest
 from .models import Account, LedgerEntry, OrderSettlement, PayrollRun
 from .rates import (
     CENT,
+    DELIVERY_FEE,
+    FREE_DELIVERY_MINIMUM,
+    PLATFORM_FEE_RATE,
     RETURN_PICKUP_CHARGE,
     WAREHOUSE_PACK_FEE,
+    delivery_fee,
     money,
+    percent,
     platform_fee,
     return_check_fee,
-    shipping_fee,
 )
 
 ZERO = Decimal("0.00")
@@ -207,7 +211,7 @@ def pay_inspector(return_claim):
 def refund_return(return_request):
     """Give the customer back what they paid for the returned items.
 
-    It reverses the sale: the platform hands back the 1% it took and the
+    It reverses the sale: the platform hands back the commission it took and the
     store treasury hands back the rest. A treasury can never go below zero,
     so whatever it cannot cover is advanced by the platform and recorded as
     the store's debt, which settle_order takes back from its next sales.
@@ -224,7 +228,7 @@ def refund_return(return_request):
     if _already_paid(wallet, "return_refund", ref):
         return None
 
-    owed_by_store = gross - platform_fee(gross)
+    owed_by_store = gross - platform_fee(gross, return_request.store_order.commission_rate)
     from_store = max(min(owed_by_store, treasury.balance), ZERO)
     from_platform = gross - from_store
     shortfall = owed_by_store - from_store
@@ -248,7 +252,7 @@ def refund_return(return_request):
             platform,
             -from_platform,
             "return_refund",
-            f"Platform share of refund (1% fee back + any treasury shortfall): "
+            f"Platform share of refund (commission back + any treasury shortfall): "
             f"return #{return_request.pk}",
             order_id=order_id,
             store_id=store_id,
@@ -386,12 +390,12 @@ def settle_order(order_id):
     """Split the shopper's cash for a delivered order.
 
     For every delivered store slice:
-      * 1% goes to the platform account,
+      * the commission it was sold at goes to the platform account,
       * the rest goes to that store's treasury,
       * a percentage-wage helper/manager who finished the claim gets their
         commission out of that rest.
-    The delivery & handling fee goes to the platform (it pays for the trips
-    and the packing already advanced to couriers and warehouse workers).
+    The delivery fee agreed at checkout (nothing for free delivery) goes to
+    the platform, which already advanced the courier and packing pay.
 
     Idempotent: returns the existing OrderSettlement if already settled.
     """
@@ -416,7 +420,7 @@ def settle_order(order_id):
 
     for store_order in store_orders:
         gross = money(store_order.subtotal or ZERO)
-        fee = platform_fee(gross)
+        fee = platform_fee(gross, store_order.commission_rate)
         net = gross - fee
         store = store_order.store
         ref = f"store_order:{store_order.pk}"
@@ -426,7 +430,8 @@ def settle_order(order_id):
                 platform,
                 fee,
                 "platform_fee",
-                f"1% of order #{order.pk} sales at {store}",
+                f"{percent(store_order.commission_rate)}% commission on order "
+                f"#{order.pk} sales at {store}",
                 order_id=order.pk,
                 store_id=store.pk,
                 ref=ref,
@@ -436,7 +441,7 @@ def settle_order(order_id):
             treasury,
             net,
             "sale",
-            f"Order #{order.pk} sales (after {fee} platform fee)",
+            f"Order #{order.pk} sales (after {fee} commission)",
             order_id=order.pk,
             store_id=store.pk,
             ref=ref,
@@ -494,13 +499,15 @@ def settle_order(order_id):
         gross_total += gross
         fee_total += fee
 
-    shipping = shipping_fee(len(store_orders))
+    shipping = order.delivery_fee
+    if shipping is None:  # not placed through checkout
+        shipping = delivery_fee(gross_total)
     if shipping > 0:
         _post(
             platform,
             shipping,
             "shipping_fee",
-            f"Delivery & handling fee — order #{order.pk}",
+            f"Delivery fee — order #{order.pk}",
             order_id=order.pk,
             ref=f"order:{order.pk}",
         )
@@ -521,7 +528,7 @@ def _unsettled_returns(store, now):
     for the platform, or still open to appeal."""
     appealable = Q(appealed_at__isnull=True, appeal_deadline__gt=now)
     pending = Q(appealed_at__isnull=False, appeal_outcome="")
-    return ReturnRequest.objects.filter(store=store).filter(
+    return ReturnRequest.objects.filter(store=store).select_related("store_order").filter(
         Q(status__in=("requested", "received", "appealed"))
         | (Q(status="rejected") & appealable)
         | (Q(status="refunded", fee_deducted__gt=0) & (appealable | pending))
@@ -533,7 +540,7 @@ def _store_exposure(ret):
     trip = RETURN_PICKUP_CHARGE if ret.claims_seller_fault else ZERO
     if ret.status == "refunded":  # already refunded; only the trip is in doubt
         return trip
-    return ret.amount - platform_fee(ret.amount) + trip
+    return ret.amount - platform_fee(ret.amount, ret.store_order.commission_rate) + trip
 
 
 def _return_window():
@@ -885,6 +892,21 @@ def platform_summary():
         ).aggregate(t=Sum("amount"))["t"]
         or ZERO
     )
+    # What delivering those orders will bring in: delivery fee + commission.
+    in_transit = entries.filter(
+        kind__in=("delivery_trip", "packing"),
+        order__settlement__isnull=True,
+        order__delivery_failure__isnull=True,
+    ).values("order_id")
+    expected = sum(
+        (
+            platform_fee(so.subtotal or ZERO, so.commission_rate)
+            for so in StoreOrder.objects.filter(order_id__in=in_transit).exclude(status="Cancelled")
+        ),
+        ZERO,
+    ) + (
+        Order.objects.filter(pk__in=in_transit).aggregate(t=Sum("delivery_fee"))["t"] or ZERO
+    )
     # Trips and packing of orders that were never paid for: not coming back.
     failed = entries.filter(
         kind__in=("delivery_trip", "packing"), order__delivery_failure__isnull=False
@@ -911,9 +933,12 @@ def platform_summary():
         "return_fees_total": total("return_fee"),
         "return_fees_month": total("return_fee", month_start),
         # Courier/packing pay already advanced for orders whose cash hasn't
-        # arrived yet; it comes back with the shipping fee on delivery.
+        # arrived yet, and what delivering them will bring in.
         "in_flight": -in_flight,
-        "balance_after_in_flight": platform.balance - in_flight,
+        "expected_from_in_flight": expected,
+        "commission_percent": percent(PLATFORM_FEE_RATE),
+        "delivery_fee": DELIVERY_FEE,
+        "free_delivery_minimum": FREE_DELIVERY_MINIMUM,
         "month_net": month_net,
         "month_start": month_start,
         "failed_total": -(failed.aggregate(t=Sum("amount"))["t"] or ZERO),

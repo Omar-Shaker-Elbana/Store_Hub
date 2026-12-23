@@ -70,7 +70,7 @@ def withdraw(request):
 
 @superuser_required
 def platform(request):
-    """The website's own account: the 1% it earns, the delivery & handling
+    """The website's own account: the commission it earns, the delivery
     fees, what it pays couriers and warehouse workers, and its balance."""
     services.close_due_payrolls()
     summary = services.platform_summary()

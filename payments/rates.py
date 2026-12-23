@@ -6,9 +6,17 @@ without creating an import cycle.
 
 from decimal import ROUND_HALF_UP, Decimal
 
-# The website's cut of every product sold (1%), taken from each store's slice
-# of an order when the shopper's cash has been collected.
-PLATFORM_FEE_RATE = Decimal("0.01")
+# The website's commission on every product sold (10%), taken from each store's
+# slice of an order when the shopper's cash has been collected. Each StoreOrder
+# remembers the rate it was sold at, so changing this never rewrites old sales.
+PLATFORM_FEE_RATE = Decimal("0.10")
+
+# What the shopper pays for delivery: one flat fee per order, however many
+# stores it spans, and nothing once the products reach the minimum. This is a
+# price, not the cost: the platform still pays every trip and package below and
+# makes up the difference out of its commission.
+DELIVERY_FEE = Decimal("30.00")
+FREE_DELIVERY_MINIMUM = Decimal("500.00")
 
 # Flat pay per delivery trip. A store -> warehouse leg is one trip and a
 # warehouse -> shopper leg is another, so a one-store order has two trips.
@@ -40,24 +48,34 @@ def money(value):
     return Decimal(value).quantize(CENT, rounding=ROUND_HALF_UP)
 
 
-def platform_fee(gross):
-    """The website's 1% of a store's sales."""
-    return money(Decimal(gross) * PLATFORM_FEE_RATE)
+def platform_fee(gross, rate=None):
+    """The website's commission on `gross` sales, at `rate` (today's rate if
+    not given)."""
+    rate = PLATFORM_FEE_RATE if rate is None else rate
+    return money(Decimal(gross) * rate)
 
 
-def shipping_fee(store_count):
-    """Delivery & handling fee the shopper pays on an order that spans
-    `store_count` stores.
+def default_commission_rate():
+    """Model default: the rate in force when a sale is made."""
+    return PLATFORM_FEE_RATE
 
-    It is exactly what the platform pays out in logistics for that order: one
-    pickup trip per store, one drop-off trip, and one packing fee. Charging
-    this is what keeps the platform account from going negative, since the 1%
-    commission alone can never cover $20 trips and $10 packing. Change
-    COURIER_TRIP_FEE / WAREHOUSE_PACK_FEE and the fee follows automatically.
-    """
-    if not store_count or store_count < 1:
+
+def percent(rate):
+    """Decimal("0.10") -> "10", Decimal("0.125") -> "12.5" (for display)."""
+    return f"{(Decimal(rate) * 100).normalize():f}"
+
+
+def delivery_fee(subtotal):
+    """What a shopper pays to have `subtotal` worth of products delivered."""
+    subtotal = Decimal(subtotal or 0)
+    if subtotal <= 0 or subtotal >= FREE_DELIVERY_MINIMUM:
         return money(0)
-    return money(COURIER_TRIP_FEE * (store_count + 1) + WAREHOUSE_PACK_FEE)
+    return money(DELIVERY_FEE)
+
+
+def free_delivery_gap(subtotal):
+    """How much more the shopper needs to add to get free delivery."""
+    return money(max(FREE_DELIVERY_MINIMUM - Decimal(subtotal or 0), 0))
 
 
 def return_check_fee(item_count):

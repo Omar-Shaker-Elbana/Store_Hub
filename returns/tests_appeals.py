@@ -108,7 +108,7 @@ class WhoPaysTests(Base):
         before = bal(self.treasury(so.store))
         self.verdict(ret)
         self.assertEqual(self.wallet(), D("50"))
-        self.assertEqual(before - bal(self.treasury(so.store)), D("49.50"))
+        self.assertEqual(before - bal(self.treasury(so.store)), D("45.00"))
 
     def test_store_pays_the_trip_when_at_fault_and_broken_goods_stay_off_sale(self):
         ret, item, so = self.returned("damaged")
@@ -116,7 +116,7 @@ class WhoPaysTests(Base):
         self.verdict(ret)
         self.assertTrue(ret.seller_at_fault)
         self.assertEqual(self.wallet(), D("50"))
-        self.assertEqual(before - bal(self.treasury(so.store)), D("69.50"))
+        self.assertEqual(before - bal(self.treasury(so.store)), D("65.00"))
         self.assertEqual(self.stock(item), stock)
         self.assert_books_balance()
 
@@ -133,7 +133,7 @@ class WhoPaysTests(Base):
         self.verdict(ret)
         account.refresh_from_db()
         self.assertEqual(account.balance, 0)
-        self.assertEqual(account.debt, D("69.50"))
+        self.assertEqual(account.debt, D("65.00"))
         self.assert_books_balance()
 
     def test_item_found_fine_takes_the_trip_out_of_the_refund(self):
@@ -142,7 +142,7 @@ class WhoPaysTests(Base):
         self.verdict(ret, no_fault=True)
         self.assertEqual((ret.refund_amount, ret.fee_deducted), (D("30"), D("20")))
         self.assertEqual(self.wallet(), D("30"))
-        self.assertEqual(before - bal(self.treasury(so.store)), D("49.50"))
+        self.assertEqual(before - bal(self.treasury(so.store)), D("45.00"))
         self.assertEqual(self.stock(item), stock + 1)
         self.assertTrue(ret.can_appeal)
         self.assert_books_balance()
@@ -233,7 +233,7 @@ class AppealTests(Base):
         self.rule(ret, "refund_store_fault")
         self.assertEqual((ret.status, ret.appeal_outcome), ("refunded", "overturned"))
         self.assertEqual(self.wallet(), D("50"))
-        self.assertEqual(before - bal(self.treasury(so.store)), D("69.50"))
+        self.assertEqual(before - bal(self.treasury(so.store)), D("65.00"))
         self.assertEqual(self.stock(item), stock)
         self.assert_books_balance()
 
@@ -295,7 +295,7 @@ class HeldMoneyTests(Base):
         ret, _, so = self.returned()
         self.age(ret)
         self.verdict(ret, accepted=False)
-        self.assertEqual(self.held(so), D("69.50"))  # sale share + trip
+        self.assertEqual(self.held(so), D("65.00"))  # sale share + trip
         ReturnRequest.objects.filter(pk=ret.pk).update(appeal_deadline=timezone.now())
         self.assertEqual(self.held(so), 0)
 
@@ -304,7 +304,7 @@ class HeldMoneyTests(Base):
         self.age(ret)
         self.verdict(ret, accepted=False)
         self.appeal(ret)
-        self.assertEqual(self.held(so), D("69.50"))
+        self.assertEqual(self.held(so), D("65.00"))
         self.rule(ret, "uphold")
         self.assertEqual(self.held(so), 0)
 

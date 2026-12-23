@@ -11,11 +11,11 @@ User = settings.AUTH_USER_MODEL
 class Account(models.Model):
     """Somewhere money can sit.
 
-    * platform: the website's own account (the 1% + delivery & handling fees,
+    * platform: the website's own account (commission + delivery fees,
       minus what it pays couriers and warehouse workers). Exactly one exists.
     * user: a person's wallet. One per user, shared by every role they hold
       (owner, manager, helper, courier, warehouse worker).
-    * store: a store's treasury. Sales land here (after the platform's 1% and
+    * store: a store's treasury. Sales land here (after the platform's commission and
       any staff commission); monthly payroll then pays salaries and shares the
       profit out to the owners.
 
@@ -95,9 +95,9 @@ class LedgerEntry(models.Model):
         ("salary", "Monthly salary"),
         ("profit_share", "Profit share"),
         ("withdrawal", "Withdrawal"),
-        ("sale", "Store sales (after platform fee)"),
-        ("platform_fee", "Platform fee (1%)"),
-        ("shipping_fee", "Delivery & handling fee"),
+        ("sale", "Store sales (after commission)"),
+        ("platform_fee", "Platform commission"),
+        ("shipping_fee", "Delivery fee"),
         ("return_check", "Return inspection"),
         ("return_refund", "Return refund"),
         ("return_fee", "Return delivery fee"),
@@ -152,7 +152,7 @@ class LedgerEntry(models.Model):
 class OrderSettlement(models.Model):
     """Written once per order, when its drop-off is delivered and the courier
     hands over the shopper's cash. This row is what the superuser page lists
-    as "1% earned on order #N", and it makes settling idempotent."""
+    as "commission earned on order #N", and it makes settling idempotent."""
 
     order = models.OneToOneField(
         "orders.Order", on_delete=models.CASCADE, related_name="settlement"

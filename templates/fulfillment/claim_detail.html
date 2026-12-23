@@ -396,7 +396,7 @@
             {% if claim.membership.wage_type == "percentage" %}
               <div class="wage-hint">
                 <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 1v22M17 5H9.5a3.5 3.5 0 0 0 0 7h5a3.5 3.5 0 0 1 0 7H6"/></svg>
-                <span>You earn {{ claim.membership.wage|default:"0"|floatformat:0 }}% of this order's sales (after the 1% platform fee) once it is delivered and paid.</span>
+                <span>You earn {{ claim.membership.wage|default:"0"|floatformat:0 }}% of this order's sales (after the {{ claim.store_order.commission_percent }}% platform commission) once it is delivered and paid.</span>
               </div>
             {% endif %}
 

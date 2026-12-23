@@ -11,7 +11,7 @@ from notifications.models import Notification
 from merchant_interface.models import Membership
 from orders.models import Order, StoreOrder
 from payments import services as payments_services
-from payments.rates import shipping_fee
+from payments.rates import delivery_fee
 from products.models import Product
 
 from .models import (
@@ -231,12 +231,15 @@ def _warehouse_contact(warehouse):
 
 
 def _cod_total(order, store_orders):
-    """Cash the courier collects: the products plus the delivery & handling
-    fee for the stores that are still part of the order."""
-    if order.payment_type != "cash":
+    """Cash the courier collects: the products still part of the order plus
+    the delivery fee agreed at checkout."""
+    if order.payment_type != "cash" or not store_orders:
         return Decimal("0.00")
     products = sum((so.subtotal or Decimal("0.00") for so in store_orders), Decimal("0.00"))
-    return products + shipping_fee(len(store_orders))
+    fee = order.delivery_fee
+    if fee is None:  # not placed through checkout
+        fee = delivery_fee(products)
+    return products + fee
 
 
 def create_pickup_mission(store_order):
@@ -759,7 +762,7 @@ def _finish_dropoff(mission, user):
         delivered += 1
     if delivered:
         # The shopper's cash is in the courier's hands: split it between the
-        # platform (1%), the stores and any commissioned staff.
+        # platform (its commission), the stores and any commissioned staff.
         payments_services.settle_order(mission.order_id)
         _notify(
             mission.order.user,

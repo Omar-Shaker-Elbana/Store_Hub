@@ -1,0 +1,1522 @@
+diff --git a/delivery/services.py b/delivery/services.py
+index a949790..b3bd0ab 100644
+--- a/delivery/services.py
++++ b/delivery/services.py
+@@ -11,7 +11,7 @@ from notifications.models import Notification
+ from merchant_interface.models import Membership
+ from orders.models import Order, StoreOrder
+ from payments import services as payments_services
+-from payments.rates import shipping_fee
++from payments.rates import delivery_fee
+ from products.models import Product
+ 
+ from .models import (
+@@ -231,12 +231,15 @@ def _warehouse_contact(warehouse):
+ 
+ 
+ def _cod_total(order, store_orders):
+-    """Cash the courier collects: the products plus the delivery & handling
+-    fee for the stores that are still part of the order."""
+-    if order.payment_type != "cash":
++    """Cash the courier collects: the products still part of the order plus
++    the delivery fee agreed at checkout."""
++    if order.payment_type != "cash" or not store_orders:
+         return Decimal("0.00")
+     products = sum((so.subtotal or Decimal("0.00") for so in store_orders), Decimal("0.00"))
+-    return products + shipping_fee(len(store_orders))
++    fee = order.delivery_fee
++    if fee is None:  # not placed through checkout
++        fee = delivery_fee(products)
++    return products + fee
+ 
+ 
+ def create_pickup_mission(store_order):
+@@ -759,7 +762,7 @@ def _finish_dropoff(mission, user):
+         delivered += 1
+     if delivered:
+         # The shopper's cash is in the courier's hands: split it between the
+-        # platform (1%), the stores and any commissioned staff.
++        # platform (its commission), the stores and any commissioned staff.
+         payments_services.settle_order(mission.order_id)
+         _notify(
+             mission.order.user,
+diff --git a/delivery/tests.py b/delivery/tests.py
+index db0f81d..3b1f0a1 100644
+--- a/delivery/tests.py
++++ b/delivery/tests.py
+@@ -57,7 +57,7 @@ from . import services
+ 
+ from payments.models import Account, LedgerEntry
+ from payments.services import user_account, wallet_balance
+-from payments.rates import shipping_fee
++from payments.rates import DELIVERY_FEE
+ 
+ from . import services
+ from .models import (
+@@ -684,7 +684,7 @@ class CreateDropoffMissionTests(DeliveryTestCase):
+         self.assertIsNone(mission.store_order)
+         self.assertEqual(mission.fee, DROPOFF_FEE)
+         # products (2 x 100) + delivery & handling for a two-store order
+-        self.assertEqual(mission.cod_amount, Decimal("200.00") + shipping_fee(2))
++        self.assertEqual(mission.cod_amount, Decimal("200.00") + DELIVERY_FEE)
+         self.assertEqual(mission.pickup_address, self.warehouse.address)
+         self.assertEqual(mission.dropoff_address, order.shipping_address)
+         self.assertEqual(mission.dropoff_contact, "shopper")
+@@ -695,7 +695,7 @@ class CreateDropoffMissionTests(DeliveryTestCase):
+         StoreOrder.objects.filter(pk=so2.pk).update(status="Cancelled")
+         mission, _ = services.create_dropoff_mission(order)
+         # only the live store's products, and the fee for one store, not two
+-        self.assertEqual(mission.cod_amount, Decimal("100.00") + shipping_fee(1))
++        self.assertEqual(mission.cod_amount, Decimal("100.00") + DELIVERY_FEE)
+         self.assertEqual([i["product"] for i in mission.items_snapshot], ["Item 1"])
+ 
+     def test_no_cod_when_not_cash(self):
+@@ -706,9 +706,11 @@ class CreateDropoffMissionTests(DeliveryTestCase):
+     def test_null_subtotal_is_treated_as_zero(self):
+         order, [so] = self.order_with_stores(1)
+         StoreOrder.objects.filter(pk=so.pk).update(subtotal=None)
++        order.delivery_fee = DELIVERY_FEE  # agreed at checkout
++        order.save(update_fields=["delivery_fee"])
+         mission, _ = services.create_dropoff_mission(order)
+-        # no product money, but the delivery & handling fee is still collected
+-        self.assertEqual(mission.cod_amount, shipping_fee(1))
++        # no product money, but the agreed delivery fee is still collected
++        self.assertEqual(mission.cod_amount, DELIVERY_FEE)
+ 
+     def test_contact_prefers_full_name_over_username(self):
+         self.shopper.first_name, self.shopper.last_name = "Sara", "Ali"
+@@ -906,7 +908,7 @@ class StoreOrderSignalTests(DeliveryTestCase):
+         self.assertFalse(DeliveryMission.objects.filter(kind="dropoff").exists())
+         self.pack(order)
+         dropoff = DeliveryMission.objects.get(order=order, kind="dropoff")
+-        self.assertEqual(dropoff.cod_amount, so1.subtotal + shipping_fee(1))
++        self.assertEqual(dropoff.cod_amount, so1.subtotal + DELIVERY_FEE)
+         self.assertEqual([i["product"] for i in dropoff.items_snapshot], ["Item 1"])
+ 
+     def test_cancelling_the_only_store_order_cancels_the_order(self):
+@@ -1429,7 +1431,7 @@ class MultiStoreOrderFlowTests(DeliveryTestCase):
+         self.assertEqual(order.status, "At Warehouse")
+         self.assertEqual(WarehouseTask.objects.get(order=order).status, "completed")
+         dropoff = DeliveryMission.objects.get(order=order, kind="dropoff")
+-        self.assertEqual(dropoff.cod_amount, Decimal("200.00") + shipping_fee(2))
++        self.assertEqual(dropoff.cod_amount, Decimal("200.00") + DELIVERY_FEE)
+         self.assertEqual(dropoff.item_count, 4)
+ 
+         # A courier takes the whole order out and hands it over.
+@@ -2134,7 +2136,7 @@ class KnownBugTests(DeliveryTestCase):
+         that will not be delivered. (Reachable via admin: the merchant form
+         forbids cancelling past Processing.)"""
+         order, [so1, so2], dropoff = self.order_at_warehouse(2)
+-        self.assertEqual(dropoff.cod_amount, Decimal("200.00") + shipping_fee(2))
++        self.assertEqual(dropoff.cod_amount, Decimal("200.00") + DELIVERY_FEE)
+ 
+         so2.refresh_from_db()
+         so2.status = "Cancelled"
+@@ -2147,7 +2149,7 @@ class KnownBugTests(DeliveryTestCase):
+         )
+         self.assertIsNotNone(live)
+         # products and the delivery fee both shrink to the one remaining store
+-        self.assertEqual(live.cod_amount, so1.subtotal + shipping_fee(1))
++        self.assertEqual(live.cod_amount, so1.subtotal + DELIVERY_FEE)
+         self.assertEqual([i["product"] for i in live.items_snapshot], ["Item 1"])
+ 
+  
+diff --git a/fulfillment/views.py b/fulfillment/views.py
+index 19bb346..2e67d33 100644
+--- a/fulfillment/views.py
++++ b/fulfillment/views.py
+@@ -11,6 +11,7 @@ from merchant_interface.models import Membership, Store
+ from orders.models import StoreOrder
+ from payments import services as payments_services
+ from payments.models import Account, LedgerEntry, PayrollRun
++from payments.rates import PLATFORM_FEE_RATE, percent
+ 
+ from . import services
+ from .models import OrderClaim
+@@ -189,6 +190,7 @@ def store_overview(request, store_id):
+         "staff_wallets": staff_wallets,
+         "treasury_balance": funds["balance"],
+         "funds": funds,
++        "commission_percent": percent(PLATFORM_FEE_RATE),
+         "incoming_parcels": incoming_failed_returns(store),
+         "payroll_runs": PayrollRun.objects.filter(store=store)[:6],
+         "now": timezone.now(),
+diff --git a/landing_page/views.py b/landing_page/views.py
+index f4973f0..5cc690b 100644
+--- a/landing_page/views.py
++++ b/landing_page/views.py
+@@ -1,5 +1,7 @@
+ from django.shortcuts import redirect, render
+ 
++from payments.rates import PLATFORM_FEE_RATE, percent
++
+ # from shopper_interface.recommendations import get_recommendations_for_user
+ 
+ 
+@@ -8,4 +10,6 @@ def home(request):
+     # recommended_products = get_recommendations_for_user(request.user, limit=12)
+     if request.user.is_authenticated:
+         return redirect("shopper_interface:home")
+-    return render(request, "landing/index.html")
++    return render(
++        request, "landing/index.html", {"commission_percent": percent(PLATFORM_FEE_RATE)}
++    )
+diff --git a/orders/migrations/0015_order_delivery_fee_storeorder_commission_rate.py b/orders/migrations/0015_order_delivery_fee_storeorder_commission_rate.py
+new file mode 100644
+index 0000000..c677b1a
+--- /dev/null
++++ b/orders/migrations/0015_order_delivery_fee_storeorder_commission_rate.py
+@@ -0,0 +1,53 @@
++from decimal import Decimal
++
++from django.db import migrations, models
++
++import payments.rates
++
++
++def backfill_delivery_fee(apps, schema_editor):
++    """Orders placed before the flat fee keep what they were quoted:
++    $20 x (stores + 1) + $10, or what was actually collected if settled."""
++    Order = apps.get_model("orders", "Order")
++    OrderSettlement = apps.get_model("payments", "OrderSettlement")
++    settled = dict(OrderSettlement.objects.values_list("order_id", "shipping_fee"))
++    for order in Order.objects.filter(delivery_fee__isnull=True).iterator():
++        fee = settled.get(order.pk)
++        if fee is None:
++            stores = order.store_orders.exclude(status="Cancelled").count()
++            if not stores:
++                continue
++            fee = Decimal("20.00") * (stores + 1) + Decimal("10.00")
++        order.delivery_fee = fee
++        order.save(update_fields=["delivery_fee"])
++
++
++class Migration(migrations.Migration):
++
++    dependencies = [
++        ("orders", "0014_alter_order_status_alter_storeorder_status"),
++        ("payments", "0003_account_debt_alter_ledgerentry_kind"),
++    ]
++
++    operations = [
++        migrations.AddField(
++            model_name="order",
++            name="delivery_fee",
++            field=models.DecimalField(blank=True, decimal_places=2, max_digits=10, null=True),
++        ),
++        # Added with the old 1% so existing sales are stamped with it...
++        migrations.AddField(
++            model_name="storeorder",
++            name="commission_rate",
++            field=models.DecimalField(decimal_places=4, default=Decimal("0.01"), max_digits=5),
++        ),
++        # ...then new sales take today's rate.
++        migrations.AlterField(
++            model_name="storeorder",
++            name="commission_rate",
++            field=models.DecimalField(
++                decimal_places=4, default=payments.rates.default_commission_rate, max_digits=5
++            ),
++        ),
++        migrations.RunPython(backfill_delivery_fee, migrations.RunPython.noop),
++    ]
+diff --git a/orders/models.py b/orders/models.py
+index a057cfa..b534948 100644
+--- a/orders/models.py
++++ b/orders/models.py
+@@ -2,6 +2,7 @@ from django.conf import settings
+ from django.db import models
+ 
+ from merchant_interface.models import Store
++from payments.rates import default_commission_rate, percent
+ from products.models import Product
+ 
+ User = settings.AUTH_USER_MODEL
+@@ -38,6 +39,11 @@ class Order(models.Model):
+     total_price = models.DecimalField(
+         max_digits=10, decimal_places=2, null=True, blank=True
+     )
++    # Agreed at checkout and never recalculated, so a later cancellation can't
++    # change what the shopper was promised.
++    delivery_fee = models.DecimalField(
++        max_digits=10, decimal_places=2, null=True, blank=True
++    )
+     shipping_address = models.CharField(max_length=255, null=True, blank=True)
+     payment_type = models.CharField(
+         max_length=4, choices=PAYMENT_CHOICES, null=True, blank=True
+@@ -93,6 +99,11 @@ class StoreOrder(models.Model):
+     subtotal = models.DecimalField(
+         max_digits=10, decimal_places=2, null=True, blank=True
+     )
++    # The platform's commission rate when this was sold. Settlement and refunds
++    # both use it, so a sale is always reversed at the rate it was made at.
++    commission_rate = models.DecimalField(
++        max_digits=5, decimal_places=4, default=default_commission_rate
++    )
+ 
+     class Meta:
+         ordering = ["-order__created_at"]
+@@ -102,6 +113,10 @@ class StoreOrder(models.Model):
+             )
+         ]
+ 
++    @property
++    def commission_percent(self):
++        return percent(self.commission_rate)
++
+     def __str__(self):
+         return f"{self.store} portion of Order #{self.order_id} — {self.status}"
+ 
+diff --git a/orders/views.py b/orders/views.py
+index 47ca821..f00e3c3 100644
+--- a/orders/views.py
++++ b/orders/views.py
+@@ -7,7 +7,7 @@ from django.shortcuts import get_object_or_404, redirect, render
+ from delivery.services import cod_block_message
+ from merchant_interface.models import Membership, Store
+ from notifications.models import Notification
+-from payments.rates import shipping_fee
++from payments.rates import delivery_fee, free_delivery_gap
+ from products.models import Product
+ from shopper_interface.models import Cart, CartItem
+ 
+@@ -125,10 +125,8 @@ def checkout_view(request):
+ 
+     order_form = forms.OrderForm()
+ 
+-    # The shopper pays a delivery & handling fee that covers the courier
+-    # trips and packing this order will cost (see payments/rates.py).
+-    store_count = len({item.product.store_id for item in items if item.product})
+-    delivery_fee = shipping_fee(store_count)
++    # Flat delivery fee, free above a minimum (see payments/rates.py).
++    fee = delivery_fee(subtotal)
+ 
+     return render(
+         request,
+@@ -136,8 +134,9 @@ def checkout_view(request):
+         {
+             "items": items,
+             "subtotal": subtotal,
+-            "shipping_fee": delivery_fee,
+-            "total": subtotal + delivery_fee,
++            "shipping_fee": fee,
++            "free_delivery_gap": free_delivery_gap(subtotal),
++            "total": subtotal + fee,
+             "order_form": order_form,
+             "cod_blocked": cod_block_message(request.user),
+         },
+@@ -189,13 +188,20 @@ def Place_Order_View(request):
+             )
+             return redirect("shopper_interface:cart")
+ 
+-    # Same fee the checkout page showed: one pickup trip per store, one
+-    # drop-off trip and one packing fee.
+-    delivery_fee = shipping_fee(len({locked_products[item.product_id].store_id for item in items}))
++    # Priced from the same current prices the order lines are saved with (not
++    # the cart's cached total), so the fee and the cash collected always agree.
++    subtotal = sum(
++        (locked_products[item.product_id].discounted_price
++         or locked_products[item.product_id].selling_price
++         or 0) * item.quantity
++        for item in items
++    )
++    fee = delivery_fee(subtotal)
+ 
+     current_order = Order.objects.create(
+         user=request.user,
+-        total_price=current_cart.total_price + delivery_fee,
++        total_price=subtotal + fee,
++        delivery_fee=fee,
+         **order_form.cleaned_data,
+     )
+ 
+diff --git a/payments/migrations/0004_alter_ledgerentry_kind_commission.py b/payments/migrations/0004_alter_ledgerentry_kind_commission.py
+new file mode 100644
+index 0000000..3ce5ae0
+--- /dev/null
++++ b/payments/migrations/0004_alter_ledgerentry_kind_commission.py
+@@ -0,0 +1,18 @@
++# Generated by Django 6.1.4 on 2026-12-23 09:32
++
++from django.db import migrations, models
++
++
++class Migration(migrations.Migration):
++
++    dependencies = [
++        ('payments', '0003_account_debt_alter_ledgerentry_kind'),
++    ]
++
++    operations = [
++        migrations.AlterField(
++            model_name='ledgerentry',
++            name='kind',
++            field=models.CharField(choices=[('delivery_trip', 'Delivery trip'), ('packing', 'Package packed'), ('commission', 'Order commission'), ('salary', 'Monthly salary'), ('profit_share', 'Profit share'), ('withdrawal', 'Withdrawal'), ('sale', 'Store sales (after commission)'), ('platform_fee', 'Platform commission'), ('shipping_fee', 'Delivery fee'), ('return_check', 'Return inspection'), ('return_refund', 'Return refund'), ('return_fee', 'Return delivery fee'), ('debt_repayment', 'Refund debt repaid')], max_length=16),
++        ),
++    ]
+diff --git a/payments/models.py b/payments/models.py
+index 3f5eba5..95e23ea 100644
+--- a/payments/models.py
++++ b/payments/models.py
+@@ -11,11 +11,11 @@ User = settings.AUTH_USER_MODEL
+ class Account(models.Model):
+     """Somewhere money can sit.
+ 
+-    * platform: the website's own account (the 1% + delivery & handling fees,
++    * platform: the website's own account (commission + delivery fees,
+       minus what it pays couriers and warehouse workers). Exactly one exists.
+     * user: a person's wallet. One per user, shared by every role they hold
+       (owner, manager, helper, courier, warehouse worker).
+-    * store: a store's treasury. Sales land here (after the platform's 1% and
++    * store: a store's treasury. Sales land here (after the platform's commission and
+       any staff commission); monthly payroll then pays salaries and shares the
+       profit out to the owners.
+ 
+@@ -95,9 +95,9 @@ class LedgerEntry(models.Model):
+         ("salary", "Monthly salary"),
+         ("profit_share", "Profit share"),
+         ("withdrawal", "Withdrawal"),
+-        ("sale", "Store sales (after platform fee)"),
+-        ("platform_fee", "Platform fee (1%)"),
+-        ("shipping_fee", "Delivery & handling fee"),
++        ("sale", "Store sales (after commission)"),
++        ("platform_fee", "Platform commission"),
++        ("shipping_fee", "Delivery fee"),
+         ("return_check", "Return inspection"),
+         ("return_refund", "Return refund"),
+         ("return_fee", "Return delivery fee"),
+@@ -152,7 +152,7 @@ class LedgerEntry(models.Model):
+ class OrderSettlement(models.Model):
+     """Written once per order, when its drop-off is delivered and the courier
+     hands over the shopper's cash. This row is what the superuser page lists
+-    as "1% earned on order #N", and it makes settling idempotent."""
++    as "commission earned on order #N", and it makes settling idempotent."""
+ 
+     order = models.OneToOneField(
+         "orders.Order", on_delete=models.CASCADE, related_name="settlement"
+diff --git a/payments/rates.py b/payments/rates.py
+index 1970dbb..050ac3d 100644
+--- a/payments/rates.py
++++ b/payments/rates.py
+@@ -6,9 +6,17 @@ without creating an import cycle.
+ 
+ from decimal import ROUND_HALF_UP, Decimal
+ 
+-# The website's cut of every product sold (1%), taken from each store's slice
+-# of an order when the shopper's cash has been collected.
+-PLATFORM_FEE_RATE = Decimal("0.01")
++# The website's commission on every product sold (10%), taken from each store's
++# slice of an order when the shopper's cash has been collected. Each StoreOrder
++# remembers the rate it was sold at, so changing this never rewrites old sales.
++PLATFORM_FEE_RATE = Decimal("0.10")
++
++# What the shopper pays for delivery: one flat fee per order, however many
++# stores it spans, and nothing once the products reach the minimum. This is a
++# price, not the cost: the platform still pays every trip and package below and
++# makes up the difference out of its commission.
++DELIVERY_FEE = Decimal("30.00")
++FREE_DELIVERY_MINIMUM = Decimal("500.00")
+ 
+ # Flat pay per delivery trip. A store -> warehouse leg is one trip and a
+ # warehouse -> shopper leg is another, so a one-store order has two trips.
+@@ -40,24 +48,34 @@ def money(value):
+     return Decimal(value).quantize(CENT, rounding=ROUND_HALF_UP)
+ 
+ 
+-def platform_fee(gross):
+-    """The website's 1% of a store's sales."""
+-    return money(Decimal(gross) * PLATFORM_FEE_RATE)
++def platform_fee(gross, rate=None):
++    """The website's commission on `gross` sales, at `rate` (today's rate if
++    not given)."""
++    rate = PLATFORM_FEE_RATE if rate is None else rate
++    return money(Decimal(gross) * rate)
+ 
+ 
+-def shipping_fee(store_count):
+-    """Delivery & handling fee the shopper pays on an order that spans
+-    `store_count` stores.
++def default_commission_rate():
++    """Model default: the rate in force when a sale is made."""
++    return PLATFORM_FEE_RATE
+ 
+-    It is exactly what the platform pays out in logistics for that order: one
+-    pickup trip per store, one drop-off trip, and one packing fee. Charging
+-    this is what keeps the platform account from going negative, since the 1%
+-    commission alone can never cover $20 trips and $10 packing. Change
+-    COURIER_TRIP_FEE / WAREHOUSE_PACK_FEE and the fee follows automatically.
+-    """
+-    if not store_count or store_count < 1:
++
++def percent(rate):
++    """Decimal("0.10") -> "10", Decimal("0.125") -> "12.5" (for display)."""
++    return f"{(Decimal(rate) * 100).normalize():f}"
++
++
++def delivery_fee(subtotal):
++    """What a shopper pays to have `subtotal` worth of products delivered."""
++    subtotal = Decimal(subtotal or 0)
++    if subtotal <= 0 or subtotal >= FREE_DELIVERY_MINIMUM:
+         return money(0)
+-    return money(COURIER_TRIP_FEE * (store_count + 1) + WAREHOUSE_PACK_FEE)
++    return money(DELIVERY_FEE)
++
++
++def free_delivery_gap(subtotal):
++    """How much more the shopper needs to add to get free delivery."""
++    return money(max(FREE_DELIVERY_MINIMUM - Decimal(subtotal or 0), 0))
+ 
+ 
+ def return_check_fee(item_count):
+diff --git a/payments/services.py b/payments/services.py
+index 2f1ab6b..770d440 100644
+--- a/payments/services.py
++++ b/payments/services.py
+@@ -20,12 +20,16 @@ from returns.models import RETURN_WINDOW_DAYS, ReturnRequest
+ from .models import Account, LedgerEntry, OrderSettlement, PayrollRun
+ from .rates import (
+     CENT,
++    DELIVERY_FEE,
++    FREE_DELIVERY_MINIMUM,
++    PLATFORM_FEE_RATE,
+     RETURN_PICKUP_CHARGE,
+     WAREHOUSE_PACK_FEE,
++    delivery_fee,
+     money,
++    percent,
+     platform_fee,
+     return_check_fee,
+-    shipping_fee,
+ )
+ 
+ ZERO = Decimal("0.00")
+@@ -207,7 +211,7 @@ def pay_inspector(return_claim):
+ def refund_return(return_request):
+     """Give the customer back what they paid for the returned items.
+ 
+-    It reverses the sale: the platform hands back the 1% it took and the
++    It reverses the sale: the platform hands back the commission it took and the
+     store treasury hands back the rest. A treasury can never go below zero,
+     so whatever it cannot cover is advanced by the platform and recorded as
+     the store's debt, which settle_order takes back from its next sales.
+@@ -224,7 +228,7 @@ def refund_return(return_request):
+     if _already_paid(wallet, "return_refund", ref):
+         return None
+ 
+-    owed_by_store = gross - platform_fee(gross)
++    owed_by_store = gross - platform_fee(gross, return_request.store_order.commission_rate)
+     from_store = max(min(owed_by_store, treasury.balance), ZERO)
+     from_platform = gross - from_store
+     shortfall = owed_by_store - from_store
+@@ -248,7 +252,7 @@ def refund_return(return_request):
+             platform,
+             -from_platform,
+             "return_refund",
+-            f"Platform share of refund (1% fee back + any treasury shortfall): "
++            f"Platform share of refund (commission back + any treasury shortfall): "
+             f"return #{return_request.pk}",
+             order_id=order_id,
+             store_id=store_id,
+@@ -386,12 +390,12 @@ def settle_order(order_id):
+     """Split the shopper's cash for a delivered order.
+ 
+     For every delivered store slice:
+-      * 1% goes to the platform account,
++      * the commission it was sold at goes to the platform account,
+       * the rest goes to that store's treasury,
+       * a percentage-wage helper/manager who finished the claim gets their
+         commission out of that rest.
+-    The delivery & handling fee goes to the platform (it pays for the trips
+-    and the packing already advanced to couriers and warehouse workers).
++    The delivery fee agreed at checkout (nothing for free delivery) goes to
++    the platform, which already advanced the courier and packing pay.
+ 
+     Idempotent: returns the existing OrderSettlement if already settled.
+     """
+@@ -416,7 +420,7 @@ def settle_order(order_id):
+ 
+     for store_order in store_orders:
+         gross = money(store_order.subtotal or ZERO)
+-        fee = platform_fee(gross)
++        fee = platform_fee(gross, store_order.commission_rate)
+         net = gross - fee
+         store = store_order.store
+         ref = f"store_order:{store_order.pk}"
+@@ -426,7 +430,8 @@ def settle_order(order_id):
+                 platform,
+                 fee,
+                 "platform_fee",
+-                f"1% of order #{order.pk} sales at {store}",
++                f"{percent(store_order.commission_rate)}% commission on order "
++                f"#{order.pk} sales at {store}",
+                 order_id=order.pk,
+                 store_id=store.pk,
+                 ref=ref,
+@@ -436,7 +441,7 @@ def settle_order(order_id):
+             treasury,
+             net,
+             "sale",
+-            f"Order #{order.pk} sales (after {fee} platform fee)",
++            f"Order #{order.pk} sales (after {fee} commission)",
+             order_id=order.pk,
+             store_id=store.pk,
+             ref=ref,
+@@ -494,13 +499,15 @@ def settle_order(order_id):
+         gross_total += gross
+         fee_total += fee
+ 
+-    shipping = shipping_fee(len(store_orders))
++    shipping = order.delivery_fee
++    if shipping is None:  # not placed through checkout
++        shipping = delivery_fee(gross_total)
+     if shipping > 0:
+         _post(
+             platform,
+             shipping,
+             "shipping_fee",
+-            f"Delivery & handling fee — order #{order.pk}",
++            f"Delivery fee — order #{order.pk}",
+             order_id=order.pk,
+             ref=f"order:{order.pk}",
+         )
+@@ -521,7 +528,7 @@ def _unsettled_returns(store, now):
+     for the platform, or still open to appeal."""
+     appealable = Q(appealed_at__isnull=True, appeal_deadline__gt=now)
+     pending = Q(appealed_at__isnull=False, appeal_outcome="")
+-    return ReturnRequest.objects.filter(store=store).filter(
++    return ReturnRequest.objects.filter(store=store).select_related("store_order").filter(
+         Q(status__in=("requested", "received", "appealed"))
+         | (Q(status="rejected") & appealable)
+         | (Q(status="refunded", fee_deducted__gt=0) & (appealable | pending))
+@@ -533,7 +540,7 @@ def _store_exposure(ret):
+     trip = RETURN_PICKUP_CHARGE if ret.claims_seller_fault else ZERO
+     if ret.status == "refunded":  # already refunded; only the trip is in doubt
+         return trip
+-    return ret.amount - platform_fee(ret.amount) + trip
++    return ret.amount - platform_fee(ret.amount, ret.store_order.commission_rate) + trip
+ 
+ 
+ def _return_window():
+@@ -885,6 +892,21 @@ def platform_summary():
+         ).aggregate(t=Sum("amount"))["t"]
+         or ZERO
+     )
++    # What delivering those orders will bring in: delivery fee + commission.
++    in_transit = entries.filter(
++        kind__in=("delivery_trip", "packing"),
++        order__settlement__isnull=True,
++        order__delivery_failure__isnull=True,
++    ).values("order_id")
++    expected = sum(
++        (
++            platform_fee(so.subtotal or ZERO, so.commission_rate)
++            for so in StoreOrder.objects.filter(order_id__in=in_transit).exclude(status="Cancelled")
++        ),
++        ZERO,
++    ) + (
++        Order.objects.filter(pk__in=in_transit).aggregate(t=Sum("delivery_fee"))["t"] or ZERO
++    )
+     # Trips and packing of orders that were never paid for: not coming back.
+     failed = entries.filter(
+         kind__in=("delivery_trip", "packing"), order__delivery_failure__isnull=False
+@@ -911,9 +933,12 @@ def platform_summary():
+         "return_fees_total": total("return_fee"),
+         "return_fees_month": total("return_fee", month_start),
+         # Courier/packing pay already advanced for orders whose cash hasn't
+-        # arrived yet; it comes back with the shipping fee on delivery.
++        # arrived yet, and what delivering them will bring in.
+         "in_flight": -in_flight,
+-        "balance_after_in_flight": platform.balance - in_flight,
++        "expected_from_in_flight": expected,
++        "commission_percent": percent(PLATFORM_FEE_RATE),
++        "delivery_fee": DELIVERY_FEE,
++        "free_delivery_minimum": FREE_DELIVERY_MINIMUM,
+         "month_net": month_net,
+         "month_start": month_start,
+         "failed_total": -(failed.aggregate(t=Sum("amount"))["t"] or ZERO),
+diff --git a/payments/tests.py b/payments/tests.py
+index 9833a92..7710020 100644
+--- a/payments/tests.py
++++ b/payments/tests.py
+@@ -30,11 +30,15 @@ from . import services
+ from .models import Account, LedgerEntry, OrderSettlement, PayrollRun
+ from .rates import (
+     COURIER_TRIP_FEE,
++    DELIVERY_FEE,
++    FREE_DELIVERY_MINIMUM,
+     PLATFORM_FEE_RATE,
+     WAREHOUSE_PACK_FEE,
++    delivery_fee,
++    free_delivery_gap,
+     money,
++    percent,
+     platform_fee,
+-    shipping_fee,
+ )
+ 
+ FAST_HASHER = ["django.contrib.auth.hashers.MD5PasswordHasher"]
+@@ -71,35 +75,46 @@ def first_of_next_month_plus(days=5):
+ 
+ class RatesTests(SimpleTestCase):
+     def test_the_agreed_numbers(self):
+-        self.assertEqual(PLATFORM_FEE_RATE, D("0.01"))
++        self.assertEqual(PLATFORM_FEE_RATE, D("0.10"))
++        self.assertEqual(DELIVERY_FEE, D("30.00"))
++        self.assertEqual(FREE_DELIVERY_MINIMUM, D("500.00"))
+         self.assertEqual(COURIER_TRIP_FEE, D("20.00"))
+         self.assertEqual(WAREHOUSE_PACK_FEE, D("10.00"))
+ 
+-    def test_platform_fee_is_one_percent(self):
+-        self.assertEqual(platform_fee(D("100.00")), D("1.00"))
+-        self.assertEqual(platform_fee(D("2500")), D("25.00"))
++    def test_commission_is_ten_percent_unless_a_sale_has_its_own_rate(self):
++        self.assertEqual(platform_fee(D("100.00")), D("10.00"))
++        self.assertEqual(platform_fee(D("2500")), D("250.00"))
+         self.assertEqual(platform_fee(0), D("0.00"))
++        self.assertEqual(platform_fee(D("100.00"), D("0.01")), D("1.00"))
++        self.assertEqual(platform_fee(D("100.00"), D("0")), D("0.00"))
+ 
+-    def test_platform_fee_rounds_half_up_to_cents(self):
+-        self.assertEqual(platform_fee(D("0.50")), D("0.01"))  # 0.005 -> 0.01
+-        self.assertEqual(platform_fee(D("49.99")), D("0.50"))  # 0.4999 -> 0.50
+-        self.assertEqual(platform_fee(D("0.49")), D("0.00"))
++    def test_commission_rounds_half_up_to_cents(self):
++        self.assertEqual(platform_fee(D("0.05")), D("0.01"))  # 0.005 -> 0.01
++        self.assertEqual(platform_fee(D("49.99")), D("5.00"))
++        self.assertEqual(platform_fee(D("0.04")), D("0.00"))
++
++    def test_percent_is_readable(self):
++        self.assertEqual(percent(D("0.1000")), "10")
++        self.assertEqual(percent(D("0.0100")), "1")
++        self.assertEqual(percent(D("0.125")), "12.5")
+ 
+     def test_money_rounds_half_up(self):
+         self.assertEqual(money("1.005"), D("1.01"))
+         self.assertEqual(money("1.004"), D("1.00"))
+ 
+-    def test_shipping_fee_is_exactly_the_logistics_cost(self):
+-        # one pickup per store + one dropoff trip + one packing fee
+-        for stores in (1, 2, 3, 5):
+-            cost = COURIER_TRIP_FEE * stores + COURIER_TRIP_FEE + WAREHOUSE_PACK_FEE
+-            self.assertEqual(shipping_fee(stores), cost)
+-        self.assertEqual(shipping_fee(1), D("50.00"))
+-        self.assertEqual(shipping_fee(2), D("70.00"))
++    def test_delivery_is_a_flat_fee_below_the_minimum_and_free_from_it(self):
++        for subtotal in ("0.01", "12.00", "499.99"):
++            self.assertEqual(delivery_fee(D(subtotal)), D("30.00"))
++        for subtotal in ("500.00", "500.01", "9000"):
++            self.assertEqual(delivery_fee(D(subtotal)), D("0.00"))
++
++    def test_delivery_of_nothing_is_zero(self):
++        self.assertEqual(delivery_fee(0), D("0.00"))
++        self.assertEqual(delivery_fee(None), D("0.00"))
+ 
+-    def test_shipping_fee_of_nothing_is_zero(self):
+-        self.assertEqual(shipping_fee(0), D("0.00"))
+-        self.assertEqual(shipping_fee(None), D("0.00"))
++    def test_free_delivery_gap(self):
++        self.assertEqual(free_delivery_gap(D("12.00")), D("488.00"))
++        self.assertEqual(free_delivery_gap(D("600.00")), D("0.00"))
+ 
+ 
+ # ===========================================================================
+@@ -331,28 +346,28 @@ class SettleOrderTests(DeliveryTestCase):
+         self.assertFalse(OrderSettlement.objects.exists())
+         self.assertEqual(Account.objects.filter(kind="store").count(), 0)
+ 
+-    def test_one_percent_goes_to_the_platform_and_the_rest_to_the_store(self):
++    def test_commission_goes_to_the_platform_and_the_rest_to_the_store(self):
+         order, [so] = self.order_with_stores(1)  # 2 x $50 = $100
+         self.deliver_everything(order, [so])
+         settlement = OrderSettlement.objects.get(order=order)
+         self.assertEqual(settlement.gross_sales, D("100.00"))
+-        self.assertEqual(settlement.platform_fee, D("1.00"))
+-        self.assertEqual(settlement.shipping_fee, D("50.00"))
++        self.assertEqual(settlement.platform_fee, D("10.00"))
++        self.assertEqual(settlement.shipping_fee, D("30.00"))
+         treasury = Account.objects.get(store=so.store)
+-        self.assertEqual(treasury.balance, D("99.00"))
++        self.assertEqual(treasury.balance, D("90.00"))
+         fee_entry = LedgerEntry.objects.get(account__kind="platform", kind="platform_fee")
+-        self.assertEqual(fee_entry.amount, D("1.00"))
++        self.assertEqual(fee_entry.amount, D("10.00"))
+         self.assertEqual(fee_entry.order_id, order.pk)
+ 
+-    def test_multi_store_order_takes_one_percent_from_each_store(self):
++    def test_multi_store_order_takes_commission_from_each_store(self):
+         order, sos = self.order_with_stores(2)
+         self.deliver_everything(order, sos)
+         settlement = OrderSettlement.objects.get(order=order)
+         self.assertEqual(settlement.gross_sales, D("200.00"))
+-        self.assertEqual(settlement.platform_fee, D("2.00"))
+-        self.assertEqual(settlement.shipping_fee, shipping_fee(2))
++        self.assertEqual(settlement.platform_fee, D("20.00"))
++        self.assertEqual(settlement.shipping_fee, DELIVERY_FEE)  # one fee, not per store
+         for so in sos:
+-            self.assertEqual(Account.objects.get(store=so.store).balance, D("99.00"))
++            self.assertEqual(Account.objects.get(store=so.store).balance, D("90.00"))
+ 
+     def test_settling_twice_changes_nothing(self):
+         order, [so] = self.order_with_stores(1)
+@@ -378,11 +393,11 @@ class SettleOrderTests(DeliveryTestCase):
+             status="finished", deadline=timezone.now() + timedelta(hours=1),
+         )
+         self.deliver_everything(order, [so])
+-        # 10% of the $99.00 left after the platform's 1%
+-        self.assertEqual(services.wallet_balance(helper), D("9.90"))
+-        self.assertEqual(Account.objects.get(store=so.store).balance, D("89.10"))
++        # 10% of the $90.00 left after the platform's commission
++        self.assertEqual(services.wallet_balance(helper), D("9.00"))
++        self.assertEqual(Account.objects.get(store=so.store).balance, D("81.00"))
+         claim.refresh_from_db()
+-        self.assertEqual(claim.wage_earned, D("9.90"))
++        self.assertEqual(claim.wage_earned, D("9.00"))
+         entry = LedgerEntry.objects.get(account__user=helper)
+         self.assertEqual((entry.kind, entry.store_id), ("commission", so.store_id))
+ 
+@@ -396,7 +411,7 @@ class SettleOrderTests(DeliveryTestCase):
+         )
+         self.deliver_everything(order, [so])
+         self.assertEqual(services.wallet_balance(helper), D("0.00"))
+-        self.assertEqual(Account.objects.get(store=so.store).balance, D("99.00"))
++        self.assertEqual(Account.objects.get(store=so.store).balance, D("90.00"))
+ 
+     def test_released_and_expired_claims_earn_no_commission(self):
+         order, [so] = self.order_with_stores(1)
+@@ -419,7 +434,7 @@ class SettleOrderTests(DeliveryTestCase):
+             status="finished", deadline=timezone.now() + timedelta(hours=1),
+         )
+         self.deliver_everything(order, [so])
+-        self.assertEqual(services.wallet_balance(helper), D("99.00"))
++        self.assertEqual(services.wallet_balance(helper), D("90.00"))
+         self.assertEqual(Account.objects.get(store=so.store).balance, D("0.00"))
+ 
+     def test_commission_rounds_to_cents(self):
+@@ -431,7 +446,24 @@ class SettleOrderTests(DeliveryTestCase):
+             status="finished", deadline=timezone.now() + timedelta(hours=1),
+         )
+         self.deliver_everything(order, [so])
+-        self.assertEqual(services.wallet_balance(helper), D("33.00"))  # 99 * 33.33% = 32.9967 -> 33.00
++        self.assertEqual(services.wallet_balance(helper), D("30.00"))  # 90 * 33.33% = 29.997 -> 30.00
++
++    def test_a_sale_settles_at_the_rate_it_was_made_at(self):
++        order, [so] = self.order_with_stores(1)
++        so.commission_rate = D("0.01")  # the helpers re-save this instance
++        so.save(update_fields=["commission_rate"])
++        self.deliver_everything(order, [so])
++        self.assertEqual(OrderSettlement.objects.get(order=order).platform_fee, D("1.00"))
++        self.assertEqual(Account.objects.get(store=so.store).balance, D("99.00"))
++
++    def test_free_delivery_posts_no_fee(self):
++        order = self.new_order()
++        so = self.add_store_order(order, price=D("250.00"), qty=2)
++        order.delivery_fee = D("0.00")
++        order.save(update_fields=["delivery_fee"])
++        self.deliver_everything(order, [so])
++        self.assertEqual(OrderSettlement.objects.get(order=order).shipping_fee, D("0.00"))
++        self.assertFalse(LedgerEntry.objects.filter(kind="shipping_fee").exists())
+ 
+     def test_a_cancelled_store_order_is_not_charged(self):
+         order, [so1, so2] = self.order_with_stores(2)
+@@ -439,12 +471,12 @@ class SettleOrderTests(DeliveryTestCase):
+         self.deliver_everything(order, [so1])
+         settlement = OrderSettlement.objects.get(order=order)
+         self.assertEqual(settlement.gross_sales, D("100.00"))
+-        self.assertEqual(settlement.shipping_fee, shipping_fee(1))
++        self.assertEqual(settlement.shipping_fee, DELIVERY_FEE)
+         self.assertFalse(Account.objects.filter(store=so2.store).exists())
+ 
+ 
+ # ===========================================================================
+-# 6. The big guarantees: conservation and platform solvency
++# 6. The big guarantees: conservation and the platform's balance
+ # ===========================================================================
+ 
+ 
+@@ -474,20 +506,22 @@ class MoneyIntegrityTests(DeliveryTestCase):
+         order, dropoff = self.run_order(2, commission=D("12.50"))
+         self.assertEqual(self.total_in_system(), dropoff.cod_amount)
+ 
+-    def test_the_platform_ends_with_exactly_its_one_percent(self):
+-        order, dropoff = self.run_order(1)
++    def test_a_small_order_costs_the_platform_the_delivery_shortfall(self):
++        order, dropoff = self.run_order(1)  # $100: +10 commission +30 fee -50 costs
+         platform = services.platform_account()
+         platform.refresh_from_db()
+-        self.assertEqual(platform.balance, D("1.00"))
++        self.assertEqual(platform.balance, D("-10.00"))
+ 
+-    def test_many_orders_never_leave_the_platform_negative(self):
+-        # varied sizes, store counts and prices, including awkward rounding
++    def test_platform_balance_is_commission_plus_fees_minus_logistics(self):
++        # varied sizes, store counts and prices, including free delivery
+         shapes = [(1, D("50.00"), 2), (2, D("19.99"), 3), (3, D("7.33"), 1), (1, D("1.00"), 1), (2, D("333.33"), 4)]
+-        expected_fees = D("0.00")
++        expected = D("0.00")
+         for stores, price, qty in shapes:
+             order = self.new_order()
+             sos = [self.add_store_order(order, price=price, qty=qty, product_name=f"p{i}") for i in range(stores)]
+-            expected_fees += sum(platform_fee(price * qty) for _ in sos)
++            expected += sum(platform_fee(price * qty) for _ in sos)
++            expected += delivery_fee(price * qty * stores)
++            expected -= COURIER_TRIP_FEE * (stores + 1) + WAREHOUSE_PACK_FEE
+             for so in sos:
+                 self.deliver_pickup(so)
+             self.pack(order)
+@@ -495,30 +529,30 @@ class MoneyIntegrityTests(DeliveryTestCase):
+             claim = self.claim(dropoff, self.courier2)
+             self.pick_up(claim, self.courier2)
+             self.complete(claim, self.courier2)
+-            platform = services.platform_account()
+-            platform.refresh_from_db()
+-            self.assertGreaterEqual(platform.balance, 0)  # after EVERY delivered order
+         platform = services.platform_account()
+         platform.refresh_from_db()
+-        self.assertEqual(platform.balance, expected_fees)
++        self.assertEqual(platform.balance, expected)
+         self.assertEqual(OrderSettlement.objects.count(), len(shapes))
+ 
+-    def test_platform_only_dips_while_an_order_is_in_transit_and_recovers(self):
++    def test_platform_summary_while_in_transit_and_after_delivery(self):
+         order, [so] = self.order_with_stores(1)
++        order.delivery_fee = DELIVERY_FEE
++        order.save(update_fields=["delivery_fee"])
+         self.deliver_pickup(so)
+         self.pack(order)
+         dropoff = DeliveryMission.objects.get(order=order, kind="dropoff")
+         summary = services.platform_summary()
+         self.assertEqual(summary["balance"], D("-30.00"))  # pickup $20 + packing $10 advanced
+         self.assertEqual(summary["in_flight"], D("30.00"))
+-        self.assertEqual(summary["balance_after_in_flight"], D("0.00"))
++        self.assertEqual(summary["expected_from_in_flight"], D("40.00"))  # $30 fee + $10 commission
+ 
+         claim = self.claim(dropoff, self.courier2)
+         self.pick_up(claim, self.courier2)
+         self.complete(claim, self.courier2)
+         summary = services.platform_summary()
+-        self.assertEqual(summary["balance"], D("1.00"))
++        self.assertEqual(summary["balance"], D("-10.00"))
+         self.assertEqual(summary["in_flight"], D("0.00"))
++        self.assertEqual(summary["expected_from_in_flight"], D("0.00"))
+ 
+     def test_withdrawing_never_changes_what_the_platform_holds(self):
+         self.run_order(1)
+@@ -529,12 +563,12 @@ class MoneyIntegrityTests(DeliveryTestCase):
+     def test_platform_summary_numbers(self):
+         self.run_order(1)
+         summary = services.platform_summary()
+-        self.assertEqual(summary["fees_total"], D("1.00"))
+-        self.assertEqual(summary["fees_month"], D("1.00"))
+-        self.assertEqual(summary["shipping_total"], D("50.00"))
++        self.assertEqual(summary["fees_total"], D("10.00"))
++        self.assertEqual(summary["fees_month"], D("10.00"))
++        self.assertEqual(summary["shipping_total"], D("30.00"))
+         self.assertEqual(summary["courier_total"], D("40.00"))
+         self.assertEqual(summary["packing_total"], D("10.00"))
+-        self.assertEqual(summary["month_net"], D("1.00"))
++        self.assertEqual(summary["month_net"], D("-10.00"))
+         self.assertEqual(summary["orders_settled"], 1)
+ 
+     def test_warehouse_worker_payouts_report(self):
+@@ -930,7 +964,7 @@ class PlatformViewTests(TestCase):
+ 
+ 
+ class PlatformPageWithOrdersTests(DeliveryTestCase):
+-    def test_superuser_sees_the_one_percent_per_order_and_worker_payouts(self):
++    def test_superuser_sees_commission_per_order_and_worker_payouts(self):
+         order, [so] = self.order_with_stores(1)
+         self.deliver_pickup(so)
+         self.pack(order)
+@@ -941,12 +975,12 @@ class PlatformPageWithOrdersTests(DeliveryTestCase):
+ 
+         self.client.force_login(make_user("root", is_staff=True, is_superuser=True))
+         response = self.client.get(reverse("payments:platform"))
+-        self.assertEqual(response.context["summary"]["fees_total"], D("1.00"))
+-        self.assertEqual(response.context["summary"]["balance"], D("1.00"))
++        self.assertEqual(response.context["summary"]["fees_total"], D("10.00"))
++        self.assertEqual(response.context["summary"]["balance"], D("-10.00"))
+         self.assertEqual([x.order_id for x in response.context["settlements"]], [order.pk])
+         self.assertContains(response, f"#{order.pk}")
+         self.assertContains(response, "wh-staff")  # the warehouse worker who was paid
+-        self.assertContains(response, "+$1.00")  # the 1% fee on that order
++        self.assertContains(response, "+$10.00")  # the commission on that order
+ 
+     def test_in_transit_orders_explain_the_temporary_dip(self):
+         order, [so] = self.order_with_stores(1)
+@@ -1013,33 +1047,68 @@ class CheckoutFeeTests(TestCase):
+         self.cart.total_price = (self.cart.total_price or D("0")) + D(price) * qty
+         self.cart.save()
+ 
+-    def test_one_store_checkout_shows_the_fee_and_total(self):
++    def place(self):
++        self.client.post(
++            reverse("place_order"), {"shipping_address": "1 Nile St, Cairo", "payment_type": "cash"}
++        )
++        return Order.objects.get()
++
++    def test_checkout_shows_the_flat_fee_total_and_free_delivery_gap(self):
++        self.add(make_store())
++        response = self.client.get(reverse("checkout"))
++        self.assertEqual(response.context["shipping_fee"], DELIVERY_FEE)
++        self.assertEqual(response.context["total"], D("100.00") + DELIVERY_FEE)
++        self.assertContains(response, "Add $400.00 more for free delivery.")
++
++    def test_fee_does_not_grow_with_the_number_of_stores(self):
++        self.add(make_store())
++        self.add(make_store())
+         self.add(make_store())
+         response = self.client.get(reverse("checkout"))
+-        self.assertEqual(response.context["shipping_fee"], shipping_fee(1))
+-        self.assertEqual(response.context["total"], D("100.00") + shipping_fee(1))
+-        self.assertContains(response, "Delivery &amp; handling")
+-        self.assertNotContains(response, "Free")
+-
+-    def test_fee_grows_with_the_number_of_stores_not_items(self):
+-        store_a, store_b = make_store(), make_store()
+-        self.add(store_a)
+-        self.add(store_a, qty=3)
+-        self.add(store_b)
++        self.assertEqual(response.context["shipping_fee"], DELIVERY_FEE)
++
++    def test_delivery_is_free_from_the_minimum(self):
++        self.add(make_store(), price="250.00", qty=2)
+         response = self.client.get(reverse("checkout"))
+-        self.assertEqual(response.context["shipping_fee"], shipping_fee(2))
++        self.assertEqual(response.context["total"], D("500.00"))
++        self.assertContains(response, "<span>Free</span>")
++        self.assertNotContains(response, "more for free delivery")
++        order = self.place()
++        self.assertEqual((order.delivery_fee, order.total_price), (D("0.00"), D("500.00")))
+ 
+-    def test_placing_the_order_stores_products_plus_fee(self):
+-        store_a, store_b = make_store(), make_store()
+-        self.add(store_a)
+-        self.add(store_b, price="50.00")
+-        response = self.client.post(
+-            reverse("place_order"), {"shipping_address": "1 Nile St, Cairo", "payment_type": "cash"}
+-        )
+-        self.assertEqual(response.status_code, 302)
+-        order = Order.objects.get()
+-        self.assertEqual(order.total_price, D("150.00") + shipping_fee(2))
+-        self.assertEqual(order.store_orders.count(), 2)
++    def test_placing_the_order_stores_products_plus_fee_and_the_rate(self):
++        self.add(make_store())
++        self.add(make_store(), price="50.00")
++        order = self.place()
++        self.assertEqual(order.delivery_fee, DELIVERY_FEE)
++        self.assertEqual(order.total_price, D("150.00") + DELIVERY_FEE)
++        self.assertEqual({so.commission_rate for so in order.store_orders.all()}, {PLATFORM_FEE_RATE})
++
++    def test_a_stale_cart_total_does_not_decide_the_fee(self):
++        self.add(make_store())
++        self.cart.total_price = D("900.00")
++        self.cart.save()
++        order = self.place()
++        self.assertEqual(order.total_price, D("100.00") + DELIVERY_FEE)
++
++    def test_free_delivery_stays_free_if_a_store_is_cancelled(self):
++        from delivery import services as delivery_services
++
++        self.add(make_store(), price="400.00")
++        self.add(make_store(), price="100.00")
++        order = self.place()
++        order.store_orders.filter(subtotal=D("100.00")).update(status="Cancelled")
++        live = list(order.store_orders.exclude(status="Cancelled"))
++        self.assertEqual(delivery_services._cod_total(order, live), D("400.00"))
++
++    def test_cart_page_and_its_updates_use_the_same_fee(self):
++        self.add(make_store())
++        page = self.client.get(reverse("shopper_interface:cart"))
++        self.assertContains(page, 'data-fee="30.00" data-free-from="500.00"')
++        item = CartItem.objects.get()
++        url = reverse("shopper_interface:update_cart_item", args=[item.pk])
++        self.assertEqual(self.client.post(url, {"quantity": 2}).json()["delivery_fee"], 30.0)
++        self.assertEqual(self.client.post(url, {"quantity": 5}).json()["delivery_fee"], 0.0)
+ 
+     def test_the_courier_will_be_asked_for_exactly_what_checkout_showed(self):
+         self.add(make_store())
+diff --git a/payments/tests_holds.py b/payments/tests_holds.py
+index e3420f7..eda4d9b 100644
+--- a/payments/tests_holds.py
++++ b/payments/tests_holds.py
+@@ -17,7 +17,7 @@ from .tests import aware, fund
+ 
+ 
+ class EarningsHoldTests(ReturnsTestCase):
+-    """One delivered order of 2 x $50: $99 reaches the treasury."""
++    """One delivered order of 2 x $50: $90 reaches the treasury."""
+ 
+     def setUp(self):
+         super().setUp()
+@@ -40,24 +40,24 @@ class EarningsHoldTests(ReturnsTestCase):
+         self.assertIsNone(error)
+ 
+     def test_money_is_held_during_the_window_and_released_after(self):
+-        self.assertEqual(services.store_funds(self.store)["held"], D("99.00"))
++        self.assertEqual(services.store_funds(self.store)["held"], D("90.00"))
+         self.age(15)
+         self.assertEqual(services.store_funds(self.store)["held"], D("0.00"))
+ 
+     def test_an_early_payroll_cannot_pay_out_held_money(self):
+         services.run_payroll_now()
+         self.assertEqual(services.wallet_balance(self.owner), D("0.00"))
+-        self.assertEqual(self.treasury(self.store).balance, D("99.00"))
++        self.assertEqual(self.treasury(self.store).balance, D("90.00"))
+ 
+     def test_cleared_money_is_paid_out(self):
+         self.age(15)
+         services.run_payroll_now()
+-        self.assertEqual(services.wallet_balance(self.owner), D("99.00"))
++        self.assertEqual(services.wallet_balance(self.owner), D("90.00"))
+ 
+     def test_a_pending_return_keeps_its_value_held_after_the_window(self):
+         self.file(self.item, 1)
+         self.age(15)
+-        self.assertEqual(services.store_funds(self.store)["held"], D("49.50"))
++        self.assertEqual(services.store_funds(self.store)["held"], D("45.00"))
+ 
+     def test_salaries_wait_for_held_money_then_get_paid_in_full(self):
+         helper = self.make_staff(self.store)
+@@ -86,12 +86,12 @@ class EarningsHoldTests(ReturnsTestCase):
+     def test_uncovered_refund_becomes_debt_and_is_taken_from_the_next_sale(self):
+         self.age(13)
+         treasury = self.treasury(self.store)
+-        fund(treasury, "-99.00", kind="withdrawal")  # already spent
++        fund(treasury, "-90.00", kind="withdrawal")  # already spent
+         ret = self.file(self.item, 2)
+         self.carry_to_store(ret)
+         self.inspect(ret)
+         treasury.refresh_from_db()
+-        self.assertEqual((treasury.balance, treasury.debt), (D("0.00"), D("99.00")))
++        self.assertEqual((treasury.balance, treasury.debt), (D("0.00"), D("90.00")))
+ 
+         order = self.new_order()
+         so = self.add_store_order(order, store=self.store, qty=3)  # $150
+@@ -102,15 +102,15 @@ class EarningsHoldTests(ReturnsTestCase):
+         _, error = self.complete(claim)
+         self.assertIsNone(error)
+         treasury.refresh_from_db()
+-        self.assertEqual((treasury.balance, treasury.debt), (D("49.50"), D("0.00")))
+-        self.assertEqual(services.platform_summary()["repaid_total"], D("99.00"))
++        self.assertEqual((treasury.balance, treasury.debt), (D("45.00"), D("0.00")))
++        self.assertEqual(services.platform_summary()["repaid_total"], D("90.00"))
+         for account in Account.objects.all():
+             self.assertEqual(account.balance, sum(e.amount for e in account.entries.all()))
+ 
+     def test_pages_show_the_hold_and_render(self):
+         self.client.force_login(self.owner)
+         page = self.client.get(reverse("fulfillment:store_overview", args=[self.store.pk]))
+-        self.assertContains(page, "Held for returns: <strong>$99.00</strong>")
++        self.assertContains(page, "Held for returns: <strong>$90.00</strong>")
+         boss = self.make_staff(self.store)
+         boss.is_superuser = boss.is_staff = True
+         boss.save()
+diff --git a/payments/views.py b/payments/views.py
+index 6137715..8ea773a 100644
+--- a/payments/views.py
++++ b/payments/views.py
+@@ -70,7 +70,7 @@ def withdraw(request):
+ 
+ @superuser_required
+ def platform(request):
+-    """The website's own account: the 1% it earns, the delivery & handling
++    """The website's own account: the commission it earns, the delivery
+     fees, what it pays couriers and warehouse workers, and its balance."""
+     services.close_due_payrolls()
+     summary = services.platform_summary()
+diff --git a/returns/tests.py b/returns/tests.py
+index dad8b7c..d3ad238 100644
+--- a/returns/tests.py
++++ b/returns/tests.py
+@@ -485,15 +485,28 @@ class AcceptedReturnTests(ReturnsTestCase):
+         treasury_before = bal(self.treasury(so.store))
+         platform_before = bal(self.platform())
+         self.accept(ret)
+-        # store hands back its 99%, the platform hands back its 1%
+-        self.assertEqual(bal(self.treasury(so.store)) - treasury_before, Decimal("-49.50"))
++        # store hands back its 90%, the platform hands back its 10%
++        self.assertEqual(bal(self.treasury(so.store)) - treasury_before, Decimal("-45.00"))
+         # platform also paid the 0.50 inspection fee (1 item)
+         self.assertEqual(
+-            bal(self.platform()) - platform_before, Decimal("-0.50") + Decimal("-0.50")
++            bal(self.platform()) - platform_before, Decimal("-5.00") + Decimal("-0.50")
+         )
+         entries = LedgerEntry.objects.filter(kind="return_refund", ref=f"return:{ret.pk}")
+         self.assertEqual(sum(e.amount for e in entries), Decimal("0.00"))
+ 
++    def test_a_sale_made_at_one_percent_is_reversed_at_one_percent(self):
++        order, so, item = self.delivered(qty=2, price=Decimal("50.00"))
++        # sold before the commission changed
++        LedgerEntry.objects.filter(order_id=order.pk).filter(kind__in=("platform_fee", "sale")).delete()
++        StoreOrder.objects.filter(pk=so.pk).update(commission_rate=Decimal("0.01"))
++        Account.objects.filter(pk=self.treasury(so.store).pk).update(balance=Decimal("99.00"))
++        ret = self.file(item, 1)
++        self.carry_to_store(ret)
++        treasury_before = bal(self.treasury(so.store))
++        self.accept(ret)
++        self.assertEqual(bal(self.treasury(so.store)) - treasury_before, Decimal("-49.50"))
++        self.assertEqual(payments.wallet_balance(self.shopper), Decimal("50.00"))
++
+     def test_partial_quantity_refunds_only_those_units(self):
+         ret, item, _ = self.received(qty=3, ret_qty=2, price=Decimal("10.00"))
+         self.accept(ret)
+@@ -502,7 +515,7 @@ class AcceptedReturnTests(ReturnsTestCase):
+     def test_shipping_fee_is_not_refunded(self):
+         ret, item, so = self.received(qty=1, ret_qty=1, price=Decimal("50.00"))
+         self.accept(ret)
+-        # paid 50 + delivery & handling; only the 50 comes back
++        # paid 50 + delivery; only the 50 comes back
+         self.assertEqual(payments.wallet_balance(self.shopper), Decimal("50.00"))
+ 
+     def test_item_goes_back_in_stock(self):
+diff --git a/returns/tests_appeals.py b/returns/tests_appeals.py
+index 56ef4e9..82bd62a 100644
+--- a/returns/tests_appeals.py
++++ b/returns/tests_appeals.py
+@@ -108,7 +108,7 @@ class WhoPaysTests(Base):
+         before = bal(self.treasury(so.store))
+         self.verdict(ret)
+         self.assertEqual(self.wallet(), D("50"))
+-        self.assertEqual(before - bal(self.treasury(so.store)), D("49.50"))
++        self.assertEqual(before - bal(self.treasury(so.store)), D("45.00"))
+ 
+     def test_store_pays_the_trip_when_at_fault_and_broken_goods_stay_off_sale(self):
+         ret, item, so = self.returned("damaged")
+@@ -116,7 +116,7 @@ class WhoPaysTests(Base):
+         self.verdict(ret)
+         self.assertTrue(ret.seller_at_fault)
+         self.assertEqual(self.wallet(), D("50"))
+-        self.assertEqual(before - bal(self.treasury(so.store)), D("69.50"))
++        self.assertEqual(before - bal(self.treasury(so.store)), D("65.00"))
+         self.assertEqual(self.stock(item), stock)
+         self.assert_books_balance()
+ 
+@@ -133,7 +133,7 @@ class WhoPaysTests(Base):
+         self.verdict(ret)
+         account.refresh_from_db()
+         self.assertEqual(account.balance, 0)
+-        self.assertEqual(account.debt, D("69.50"))
++        self.assertEqual(account.debt, D("65.00"))
+         self.assert_books_balance()
+ 
+     def test_item_found_fine_takes_the_trip_out_of_the_refund(self):
+@@ -142,7 +142,7 @@ class WhoPaysTests(Base):
+         self.verdict(ret, no_fault=True)
+         self.assertEqual((ret.refund_amount, ret.fee_deducted), (D("30"), D("20")))
+         self.assertEqual(self.wallet(), D("30"))
+-        self.assertEqual(before - bal(self.treasury(so.store)), D("49.50"))
++        self.assertEqual(before - bal(self.treasury(so.store)), D("45.00"))
+         self.assertEqual(self.stock(item), stock + 1)
+         self.assertTrue(ret.can_appeal)
+         self.assert_books_balance()
+@@ -233,7 +233,7 @@ class AppealTests(Base):
+         self.rule(ret, "refund_store_fault")
+         self.assertEqual((ret.status, ret.appeal_outcome), ("refunded", "overturned"))
+         self.assertEqual(self.wallet(), D("50"))
+-        self.assertEqual(before - bal(self.treasury(so.store)), D("69.50"))
++        self.assertEqual(before - bal(self.treasury(so.store)), D("65.00"))
+         self.assertEqual(self.stock(item), stock)
+         self.assert_books_balance()
+ 
+@@ -295,7 +295,7 @@ class HeldMoneyTests(Base):
+         ret, _, so = self.returned()
+         self.age(ret)
+         self.verdict(ret, accepted=False)
+-        self.assertEqual(self.held(so), D("69.50"))  # sale share + trip
++        self.assertEqual(self.held(so), D("65.00"))  # sale share + trip
+         ReturnRequest.objects.filter(pk=ret.pk).update(appeal_deadline=timezone.now())
+         self.assertEqual(self.held(so), 0)
+ 
+@@ -304,7 +304,7 @@ class HeldMoneyTests(Base):
+         self.age(ret)
+         self.verdict(ret, accepted=False)
+         self.appeal(ret)
+-        self.assertEqual(self.held(so), D("69.50"))
++        self.assertEqual(self.held(so), D("65.00"))
+         self.rule(ret, "uphold")
+         self.assertEqual(self.held(so), 0)
+ 
+diff --git a/shopper_interface/views.py b/shopper_interface/views.py
+index 205d1fb..3ffdd5b 100644
+--- a/shopper_interface/views.py
++++ b/shopper_interface/views.py
+@@ -5,6 +5,8 @@ from django.db.models import F
+ from django.http import JsonResponse
+ from django.shortcuts import redirect, render
+ 
++from payments.rates import (DELIVERY_FEE, FREE_DELIVERY_MINIMUM, delivery_fee)
++from payments.rates import (DELIVERY_FEE, FREE_DELIVERY_MINIMUM, delivery_fee)
+ from products.models import Product
+ from .search import search_catalog
+ from shopper_interface.recommendations import (get_frequently_bought_together,
+@@ -177,6 +179,7 @@ def update_cart_item(request, item_id):
+         "quantity": quantity,
+         "line_subtotal": float(line_subtotal),
+         "cart_subtotal": float(cart_subtotal),
++        "delivery_fee": float(delivery_fee(cart_subtotal)),
+         "item_count": item_count,
+     })
+ 
+@@ -200,6 +203,7 @@ def remove_cart_item(request, item_id):
+     return JsonResponse({
+         "success": True,
+         "cart_subtotal": float(cart_subtotal),
++        "delivery_fee": float(delivery_fee(cart_subtotal)),
+         "item_count": item_count,
+     })
+ 
+@@ -265,7 +269,13 @@ def Cart_view(request):
+             break
+ 
+     form = forms.CartItemForm()
+-    context = {"items": items, "form": form, "suggestions": suggestions[:6]}
++    context = {
++        "items": items,
++        "form": form,
++        "suggestions": suggestions[:6],
++        "delivery_fee": DELIVERY_FEE,
++        "free_delivery_minimum": FREE_DELIVERY_MINIMUM,
++    }
+     return render(request, "shopper_interface/cart.html", context)
+ 
+ 
+diff --git a/templates/fulfillment/claim_detail.html b/templates/fulfillment/claim_detail.html
+index 9e40159..0d098fc 100644
+--- a/templates/fulfillment/claim_detail.html
++++ b/templates/fulfillment/claim_detail.html
+@@ -396,7 +396,7 @@
+             {% if claim.membership.wage_type == "percentage" %}
+               <div class="wage-hint">
+                 <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 1v22M17 5H9.5a3.5 3.5 0 0 0 0 7h5a3.5 3.5 0 0 1 0 7H6"/></svg>
+-                <span>You earn {{ claim.membership.wage|default:"0"|floatformat:0 }}% of this order's sales (after the 1% platform fee) once it is delivered and paid.</span>
++                <span>You earn {{ claim.membership.wage|default:"0"|floatformat:0 }}% of this order's sales (after the {{ claim.store_order.commission_percent }}% platform commission) once it is delivered and paid.</span>
+               </div>
+             {% endif %}
+ 
+diff --git a/templates/fulfillment/store_overview.html b/templates/fulfillment/store_overview.html
+index 2fe1caa..27a079d 100644
+--- a/templates/fulfillment/store_overview.html
++++ b/templates/fulfillment/store_overview.html
+@@ -395,7 +395,7 @@
+     <div class="sidebar">
+       <div class="card">
+         <h3>Store treasury</h3>
+-        <p class="subtext">Sales after the 1% platform fee and staff commissions. Money is held while it can still be refunded, then paid out monthly: salaries first, then owner profit shares.</p>
++        <p class="subtext">Sales after the platform commission ({{ commission_percent }}%) and staff commissions. Money is held while it can still be refunded, then paid out monthly: salaries first, then owner profit shares.</p>
+         <div class="wallet-amount" style="font-size:28px;font-weight:800;font-family:'Poppins',sans-serif;margin-bottom:10px">${{ treasury_balance|floatformat:2 }}</div>
+         <div style="margin-bottom:10px;font-size:13.5px">
+           <div>Held for returns: <strong>${{ funds.held|floatformat:2 }}</strong></div>
+diff --git a/templates/landing/index.html b/templates/landing/index.html
+index 280d7a8..8e4c70f 100644
+--- a/templates/landing/index.html
++++ b/templates/landing/index.html
+@@ -190,7 +190,7 @@
+         <article class="tile tile-wallet reveal">
+           <div class="art art-wallet" aria-hidden="true"><i></i><i></i><i></i></div>
+           <h3>A wallet for your earnings</h3>
+-          <p>See what each sale brought in and withdraw when you like. The platform keeps 1% of product sales.</p>
++          <p>See what each sale brought in and withdraw when you like. The platform keeps {{ commission_percent }}% of product sales.</p>
+         </article>
+ 
+         <article class="tile tile-search reveal">
+diff --git a/templates/orders/checkout.html b/templates/orders/checkout.html
+index baf043a..2b262ac 100644
+--- a/templates/orders/checkout.html
++++ b/templates/orders/checkout.html
+@@ -114,6 +114,7 @@
+ 
+   .summary-row{display:flex;justify-content:space-between;font-size:14px;color:var(--muted);margin-bottom:12px}
+   .summary-row span:last-child{color:var(--text);font-weight:600}
++  .delivery-hint{font-size:12.5px;color:var(--muted);margin:-6px 0 12px}
+   .summary-divider{height:1px;background:var(--border);margin:14px 0}
+   .summary-total{display:flex;justify-content:space-between;font-size:18px;font-weight:700;margin-bottom:20px}
+   .summary-total span:last-child{color:var(--accent)}
+@@ -225,7 +226,8 @@
+ 
+       <div class="summary-divider"></div>
+       <div class="summary-row"><span>Subtotal</span><span>${{ subtotal|floatformat:2 }}</span></div>
+-      <div class="summary-row"><span>Delivery &amp; handling</span><span>${{ shipping_fee|floatformat:2 }}</span></div>
++      <div class="summary-row"><span>Delivery</span><span>{% if shipping_fee %}${{ shipping_fee|floatformat:2 }}{% else %}Free{% endif %}</span></div>
++      {% if shipping_fee %}<div class="delivery-hint">Add ${{ free_delivery_gap|floatformat:2 }} more for free delivery.</div>{% endif %}
+       <div class="summary-divider"></div>
+       <div class="summary-total"><span>Total</span><span>${{ total|floatformat:2 }}</span></div>
+ 
+diff --git a/templates/orders/past_order.html b/templates/orders/past_order.html
+index c2ce2cc..2156d3e 100644
+--- a/templates/orders/past_order.html
++++ b/templates/orders/past_order.html
+@@ -5,6 +5,7 @@
+     <h1>Order #{{ order.id }}</h1>
+     <p class="head-sub">{{ order.status }}. {{ order.shipping_address }}. <a href="{% url 'delivery:order_tracking' order.id %}">Track delivery</a></p>
+   </div>
++  {% if order.delivery_fee is not None %}<div class="card">Delivery: <strong>{% if order.delivery_fee %}${{ order.delivery_fee|floatformat:2 }}{% else %}Free{% endif %}</strong>{% if order.total_price %}. Total at checkout: <strong>${{ order.total_price|floatformat:2 }}</strong>{% endif %}.</div>{% endif %}
+   {% if order.delivery_failure %}<div class="card">Delivery failed: {{ order.delivery_failure.get_reason_display|lower }}. You have not been charged.</div>{% endif %}
+   {% if window_closed %}<div class="card muted">The return window for this order has passed.</div>{% endif %}
+   {% for so in store_orders %}
+diff --git a/templates/payments/platform.html b/templates/payments/platform.html
+index 6551bfb..a4220c2 100644
+--- a/templates/payments/platform.html
++++ b/templates/payments/platform.html
+@@ -19,8 +19,8 @@
+     <div class="amount {% if summary.balance < 0 %}negative{% endif %}">{% if summary.balance < 0 %}&minus;${{ summary.balance|cut:"-"|floatformat:2 }}{% else %}${{ summary.balance|floatformat:2 }}{% endif %}</div>
+     <div class="note">
+       {% if summary.in_flight > 0 %}
+-        ${{ summary.in_flight|floatformat:2 }} of courier and packing pay is advanced for orders still in transit. Once they are delivered, the balance is
+-        <strong>${{ summary.balance_after_in_flight|floatformat:2 }}</strong>.
++        ${{ summary.in_flight|floatformat:2 }} of courier and packing pay is advanced for orders still in transit. Delivering them brings in
++        <strong>${{ summary.expected_from_in_flight|floatformat:2 }}</strong> in delivery fees and commission.
+       {% else %}
+         Nothing is advanced for orders in transit right now.
+       {% endif %}
+@@ -28,8 +28,8 @@
+   </div>
+ 
+   <div class="stats">
+-    <div class="stat"><div class="s-label">1% platform fee</div><div class="s-num good">${{ summary.fees_month|floatformat:2 }}</div><div class="s-sub">This month &middot; ${{ summary.fees_total|floatformat:2 }} all time</div></div>
+-    <div class="stat"><div class="s-label">Delivery &amp; handling fees</div><div class="s-num">${{ summary.shipping_month|floatformat:2 }}</div><div class="s-sub">This month &middot; ${{ summary.shipping_total|floatformat:2 }} all time</div></div>
++    <div class="stat"><div class="s-label">Commission ({{ summary.commission_percent }}%)</div><div class="s-num good">${{ summary.fees_month|floatformat:2 }}</div><div class="s-sub">This month &middot; ${{ summary.fees_total|floatformat:2 }} all time</div></div>
++    <div class="stat"><div class="s-label">Delivery fees</div><div class="s-num">${{ summary.shipping_month|floatformat:2 }}</div><div class="s-sub">This month &middot; ${{ summary.shipping_total|floatformat:2 }} all time</div></div>
+     <div class="stat"><div class="s-label">Paid to couriers</div><div class="s-num bad">${{ summary.courier_month|floatformat:2 }}</div><div class="s-sub">This month &middot; ${{ summary.courier_total|floatformat:2 }} all time</div></div>
+     <div class="stat"><div class="s-label">Paid to warehouse workers</div><div class="s-num bad">${{ summary.packing_month|floatformat:2 }}</div><div class="s-sub">This month &middot; ${{ summary.packing_total|floatformat:2 }} all time</div></div>
+     <div class="stat"><div class="s-label">Return delivery fees</div><div class="s-num">${{ summary.return_fees_month|floatformat:2 }}</div><div class="s-sub">This month &middot; ${{ summary.return_fees_total|floatformat:2 }} all time</div></div>
+@@ -45,18 +45,18 @@
+     <h3>What moves this balance</h3>
+     <p class="sub" style="margin:0">
+       Couriers ($20 per trip) and warehouse workers ($10 per package) are paid from this account the moment they finish.
+-      The shopper pays a delivery &amp; handling fee equal to exactly those costs ($20 &times; (stores + 1) + $10), collected with the order's cash on delivery.
+-      So every delivered order leaves this account with its 1% fee; orders still in transit cause short-lived advances.
+-      On returns, the customer pays the courier trips for a change of mind, and the store pays for collecting an item that was at fault. An accepted return still costs this account the inspection pay, the 1% fee handed back and any refund the store's treasury can't cover, which the store repays from its next sales. A refused or failed delivery collects no cash, so its courier trips and packing are a loss.
++      The shopper pays a flat ${{ summary.delivery_fee|floatformat:2 }} delivery fee, or nothing from ${{ summary.free_delivery_minimum|floatformat:2 }} of products, collected with the order's cash on delivery.
++      That does not always cover the trips ($20 each, one per store plus one to the shopper) and the $10 package, so small or multi-store orders can cost this account more than they bring in; the commission ({{ summary.commission_percent }}% on new sales) makes up the difference across orders.
++      On returns, the customer pays the courier trips for a change of mind, and the store pays for collecting an item that was at fault. An accepted return still costs this account the inspection pay, the commission handed back and any refund the store's treasury can't cover, which the store repays from its next sales. A refused or failed delivery collects no cash, so its courier trips and packing are a loss.
+     </p>
+   </div>
+ 
+   <div class="card">
+-    <h3>1% earned per order</h3>
++    <h3>Commission earned per order</h3>
+     <p class="sub">The most recent settled orders.</p>
+     <div class="table-scroll">
+       <table>
+-        <thead><tr><th>Order</th><th>Shopper</th><th class="r">Product sales</th><th class="r">1% fee</th><th class="r">Delivery fee</th><th>Settled</th></tr></thead>
++        <thead><tr><th>Order</th><th>Shopper</th><th class="r">Product sales</th><th class="r">Commission</th><th class="r">Delivery fee</th><th>Settled</th></tr></thead>
+         <tbody>
+           {% for s in settlements %}
+             <tr>
+diff --git a/templates/shopper_interface/cart.html b/templates/shopper_interface/cart.html
+index 56015c5..672e760 100644
+--- a/templates/shopper_interface/cart.html
++++ b/templates/shopper_interface/cart.html
+@@ -231,6 +231,7 @@
+   .summary h3{font-size:17px;margin-bottom:18px}
+   .summary-row{display:flex;justify-content:space-between;font-size:14px;color:var(--muted);margin-bottom:12px}
+   .summary-row span:last-child{color:var(--text);font-weight:600}
++  .delivery-hint{font-size:12.5px;color:var(--muted);margin:-6px 0 12px}
+   .summary-divider{height:1px;background:var(--border);margin:14px 0}
+   .summary-total{display:flex;justify-content:space-between;font-size:18px;font-weight:700;margin-bottom:20px}
+   .summary-total span:last-child{color:var(--accent)}
+@@ -406,9 +407,10 @@
+     <div class="summary">
+       <h3>Order Summary</h3>
+       <div class="summary-row"><span>Subtotal</span><span id="summary-subtotal">$0.00</span></div>
+-      <div class="summary-row"><span>Shipping</span><span>Calculated at checkout</span></div>
++      <div class="summary-row" id="delivery-row" data-fee="{{ delivery_fee|stringformat:'s' }}" data-free-from="{{ free_delivery_minimum|stringformat:'s' }}"><span>Delivery</span><span id="summary-delivery">&nbsp;</span></div>
++      <div class="delivery-hint" id="delivery-hint" aria-live="polite" hidden></div>
+       <div class="summary-divider"></div>
+-      <div class="summary-total"><span>Estimated total</span><span id="summary-total">$0.00</span></div>
++      <div class="summary-total"><span>Total</span><span id="summary-total">$0.00</span></div>
+ 
+       <a href="{% url 'checkout' %}" class="btn-primary" id="checkout-btn">
+         Proceed to Checkout
+@@ -498,20 +500,32 @@ document.addEventListener('DOMContentLoaded', function () {
+     return lineTotal;
+   }
+ 
++  // The same rule as delivery_fee() in payments/rates.py; the figures come
++  // from the server, and its answer wins after every saved change.
++  function showTotals(subtotal, serverFee){
++    const row = document.getElementById('delivery-row');
++    if (!row) return;
++    const flat = parseFloat(row.dataset.fee);
++    const freeFrom = parseFloat(row.dataset.freeFrom);
++    const cents = Math.round(subtotal * 100);
++    const localFee = (cents <= 0 || cents >= Math.round(freeFrom * 100)) ? 0 : flat;
++    const fee = serverFee === undefined ? localFee : serverFee;
++    document.getElementById('summary-subtotal').textContent = fmt(subtotal);
++    document.getElementById('summary-delivery').textContent = fee ? fmt(fee) : (cents > 0 ? 'Free' : fmt(0));
++    document.getElementById('summary-total').textContent = fmt(subtotal + fee);
++    const hint = document.getElementById('delivery-hint');
++    hint.hidden = !fee;
++    hint.textContent = fee ? 'Add ' + fmt(freeFrom - subtotal) + ' more for free delivery.' : '';
++  }
++
+   function recalcAllOptimistic(){
+     let grand = 0;
+-    rows.forEach(row => { grand += recalcRow(row); });
+-    const subtotalEl = document.getElementById('summary-subtotal');
+-    const totalEl = document.getElementById('summary-total');
+-    if (subtotalEl) subtotalEl.textContent = fmt(grand);
+-    if (totalEl) totalEl.textContent = fmt(grand);
++    rows.forEach(row => { if (row.isConnected) grand += recalcRow(row); });
++    showTotals(grand);
+   }
+ 
+-  function applyServerTotals(cartSubtotal, itemCount){
+-    const subtotalEl = document.getElementById('summary-subtotal');
+-    const totalEl = document.getElementById('summary-total');
+-    if (subtotalEl) subtotalEl.textContent = fmt(cartSubtotal);
+-    if (totalEl) totalEl.textContent = fmt(cartSubtotal);
++  function applyServerTotals(cartSubtotal, itemCount, deliveryFee){
++    showTotals(cartSubtotal, deliveryFee);
+     const countEl = document.querySelector('.page-head .count');
+     if (countEl) countEl.textContent = itemCount + (itemCount === 1 ? ' item' : ' items');
+   }
+@@ -560,7 +574,7 @@ document.addEventListener('DOMContentLoaded', function () {
+           row.classList.remove('saving');
+           if (data.success){
+             if (subtotalEl) subtotalEl.textContent = fmt(data.line_subtotal);
+-            applyServerTotals(data.cart_subtotal, data.item_count);
++            applyServerTotals(data.cart_subtotal, data.item_count, data.delivery_fee);
+           } else {
+             showToast(data.error || 'Could not update quantity.', true);
+             if (data.max_quantity !== undefined){
+@@ -627,7 +641,7 @@ document.addEventListener('DOMContentLoaded', function () {
+             if (data.success){
+               setTimeout(() => {
+                 row.remove();
+-                applyServerTotals(data.cart_subtotal, data.item_count);
++                applyServerTotals(data.cart_subtotal, data.item_count, data.delivery_fee);
+                 if (data.item_count === 0){
+                   window.location.reload();
+                 }
+diff --git a/warehouse/tests.py b/warehouse/tests.py
+index 68897e5..e7ac019 100644
+--- a/warehouse/tests.py
++++ b/warehouse/tests.py
+@@ -17,7 +17,7 @@ from delivery.tests import (
+     notes_for,
+ )
+ from orders.models import StoreOrder
+-from payments.rates import shipping_fee
++from payments.rates import DELIVERY_FEE
+ from warehouse import services
+ from warehouse.models import (
+     MAX_ACTIVE_PACK_CLAIMS,
+@@ -361,7 +361,7 @@ class FinishClaimTests(PackingTestCase):
+         dropoff = DeliveryMission.objects.get(order=order, kind="dropoff")
+         self.assertEqual(dropoff.status, "open")
+         self.assertEqual(dropoff.item_count, 4)
+-        self.assertEqual(dropoff.cod_amount, sum(so.subtotal for so in sos) + shipping_fee(len(sos)))
++        self.assertEqual(dropoff.cod_amount, sum(so.subtotal for so in sos) + DELIVERY_FEE)
+ 
+     def test_couriers_cannot_see_or_claim_the_dropoff_before_packing(self):
+         order, _, task = self.ready_order(1)
+@@ -492,7 +492,7 @@ class CancellationTests(PackingTestCase):
+         services.finish_claim(claim_id=claim.pk, user=self.staff)
+         dropoff = DeliveryMission.objects.get(order=order, kind="dropoff")
+         self.assertEqual([i["product"] for i in dropoff.items_snapshot], ["Item 1"])
+-        self.assertEqual(dropoff.cod_amount, so1.subtotal + shipping_fee(1))
++        self.assertEqual(dropoff.cod_amount, so1.subtotal + DELIVERY_FEE)
+ 
+ 
+ class PackingModelTests(PackingTestCase):
