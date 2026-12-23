@@ -1,0 +1,6 @@
+{% extends "payments/_base.html" %}
+{% block nav %}
+  <a href="{% url 'orders_history' %}">My orders</a>
+  <a href="{% url 'returns:my_returns' %}">My returns</a>
+  <a href="{% url 'payments:wallet' %}">My wallet</a>
+{% endblock %}

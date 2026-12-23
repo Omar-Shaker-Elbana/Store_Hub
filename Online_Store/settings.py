@@ -51,6 +51,7 @@ INSTALLED_APPS = [
      "delivery",
     "warehouse",
     "payments",
+    "returns",
     # allauth
     "allauth",
     "allauth.account",

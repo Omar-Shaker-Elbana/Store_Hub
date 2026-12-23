@@ -295,7 +295,7 @@
         </div>
 
         {% if needs_cash %}
-          <div class="cod-hint">Collect <strong>${{ mission.cod_amount|floatformat:2 }}</strong> cash from the shopper on delivery.</div>
+          <div class="cod-hint">Collect <strong>${{ mission.cod_amount|floatformat:2 }}</strong> cash from the {% if mission.kind == "return_pickup" %}customer when you pick the item up{% else %}shopper on delivery{% endif %}.</div>
         {% endif %}
       </div>
     </div>
@@ -312,6 +312,9 @@
             <div class="timer-value" data-timer-text>--</div>
             <div class="timer-track"><div class="timer-fill" data-timer-fill></div></div>
           </div>
+          {% if mission.is_return and claim.status == "picked_up" %}
+            <p class="cod-hint">You're holding a return, so this mission stays yours until you hand it over.</p>
+          {% endif %}
         {% endif %}
 
         {% if can_act and claim.status == "claimed" %}

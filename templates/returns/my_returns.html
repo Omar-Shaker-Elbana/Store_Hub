@@ -1,0 +1,23 @@
+{% extends "returns/_base.html" %}
+{% block title %}My returns{% endblock %}
+{% block content %}
+  <div class="page-head"><h1>My returns</h1><p class="head-sub">To return something, open a delivered order.</p></div>
+  <div class="card table-scroll">
+    <table>
+      <thead><tr><th>Return</th><th>Item</th><th>Store</th><th>Status</th><th class="r">Value</th></tr></thead>
+      <tbody>
+        {% for r in returns %}
+          <tr>
+            <td><a href="{% url 'returns:return_detail' r.id %}">#{{ r.id }}</a></td>
+            <td>{{ r.quantity }} &times; {{ r.product_name }}</td>
+            <td>{{ r.store.name }}</td>
+            <td><span class="pill">{{ r.get_status_display }}</span></td>
+            <td class="r">${{ r.amount|floatformat:2 }}</td>
+          </tr>
+        {% empty %}
+          <tr><td colspan="5" class="empty-row">You haven't returned anything. <a href="{% url 'orders_history' %}">See your orders</a>.</td></tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+{% endblock %}

@@ -27,7 +27,7 @@ class DeliveryClaimInline(admin.TabularInline):
 
 @admin.register(DeliveryMission)
 class DeliveryMissionAdmin(admin.ModelAdmin):
-    list_display = ("id", "kind", "status", "order", "store_order", "fee", "cod_amount", "created_at")
+    list_display = ("id", "kind", "status", "order", "store_order", "return_request", "fee", "cod_amount", "created_at")
     list_filter = ("kind", "status")
     search_fields = ("order__id",)
     inlines = [DeliveryClaimInline]

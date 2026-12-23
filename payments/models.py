@@ -93,6 +93,9 @@ class LedgerEntry(models.Model):
         ("sale", "Store sales (after platform fee)"),
         ("platform_fee", "Platform fee (1%)"),
         ("shipping_fee", "Delivery & handling fee"),
+        ("return_check", "Return inspection"),
+        ("return_refund", "Return refund"),
+        ("return_fee", "Return delivery fee"),
     ]
 
     account = models.ForeignKey(

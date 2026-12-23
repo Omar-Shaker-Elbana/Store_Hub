@@ -17,6 +17,11 @@ from .models import (
     MAX_ACTIVE_CLAIMS,
     MAX_CODE_ATTEMPTS,
     PICKUP_FEE,
+    CASH_KINDS,
+    RETURN_DROPOFF_FEE,
+    RETURN_KINDS,
+    RETURN_PICKUP_FEE,
+    RETURN_REDELIVERY_BILL,
     DeliveryClaim,
     DeliveryMission,
     Warehouse,
@@ -85,7 +90,9 @@ def open_missions(kind=None):
     qs = DeliveryMission.objects.filter(status="open").exclude(
         claims__status__in=ACTIVE
     )
-    if kind in ("pickup", "dropoff"):
+    if kind == "returns":
+        qs = qs.filter(kind__in=RETURN_KINDS)
+    elif kind in dict(DeliveryMission.KIND_CHOICES):
         qs = qs.filter(kind=kind)
     return qs
 
@@ -113,7 +120,10 @@ def _live_store_orders(order_id):
 
 def _assign_delivery_person(mission, user):
     """Keep StoreOrder.delivery_person (shown to the shopper) pointing at
-    whoever currently holds the mission."""
+    whoever currently holds the mission. Return trips leave it alone: the
+    order itself was already delivered."""
+    if mission.kind in RETURN_KINDS:
+        return
     if mission.kind == "pickup":
         qs = StoreOrder.objects.filter(pk=mission.store_order_id)
     else:
@@ -122,6 +132,8 @@ def _assign_delivery_person(mission, user):
 
 
 def _unassign_delivery_person(mission, courier_id):
+    if mission.kind in RETURN_KINDS:
+        return
     if mission.kind == "pickup":
         qs = StoreOrder.objects.filter(pk=mission.store_order_id)
     else:
@@ -309,6 +321,127 @@ def create_dropoff_mission(order):
     return mission, None
 
 
+def _return_items_snapshot(return_request):
+    return [
+        {
+            "product": return_request.product_name or "Item",
+            "quantity": return_request.quantity,
+            "store": return_request.store.name or "",
+        }
+    ]
+
+
+def _store_location(store):
+    """(address, contact) of the merchant's pickup point."""
+    location = getattr(store, "pickup_location", None)
+    if location:
+        return (
+            location.address,
+            " · ".join(p for p in (store.name, location.phone) if p),
+        )
+    name = store.name or "the store"
+    return f"{name} — no pickup address on file, contact the store", name
+
+
+def _customer_contact(order):
+    shopper = order.user
+    return (shopper.get_full_name() or shopper.get_username()) if shopper else ""
+
+
+def create_return_pickup_mission(return_request):
+    """Customer -> merchant (straight to the store, not the warehouse),
+    carrying the returned units. Idempotent. Returns (mission, error)."""
+    live = (
+        DeliveryMission.objects.filter(return_request=return_request, kind="return_pickup")
+        .exclude(status="cancelled")
+        .first()
+    )
+    if live:
+        return live, None
+
+    order = return_request.order
+    store_address, store_contact = _store_location(return_request.store)
+    try:
+        with transaction.atomic():
+            mission = DeliveryMission.objects.create(
+                kind="return_pickup",
+                order=order,
+                return_request=return_request,
+                pickup_address=order.shipping_address or "",
+                pickup_contact=_customer_contact(order),
+                dropoff_address=store_address,
+                dropoff_contact=store_contact,
+                items_snapshot=_return_items_snapshot(return_request),
+                fee=RETURN_PICKUP_FEE,
+                cod_amount=return_request.pickup_fee,
+            )
+    except IntegrityError:  # a concurrent creator won the race
+        return (
+            DeliveryMission.objects.filter(
+                return_request=return_request, kind="return_pickup"
+            )
+            .exclude(status="cancelled")
+            .first(),
+            None,
+        )
+    return mission, None
+
+
+def create_return_dropoff_mission(return_request):
+    """Merchant -> customer, for a return the merchant rejected. The customer
+    is billed RETURN_REDELIVERY_BILL, which the courier collects in cash.
+    Idempotent. Returns (mission, error)."""
+    live = (
+        DeliveryMission.objects.filter(return_request=return_request, kind="return_dropoff")
+        .exclude(status="cancelled")
+        .first()
+    )
+    if live:
+        return live, None
+
+    order = return_request.order
+    store_address, store_contact = _store_location(return_request.store)
+    try:
+        with transaction.atomic():
+            mission = DeliveryMission.objects.create(
+                kind="return_dropoff",
+                order=order,
+                return_request=return_request,
+                pickup_address=store_address,
+                pickup_contact=store_contact,
+                dropoff_address=order.shipping_address or "",
+                dropoff_contact=_customer_contact(order),
+                items_snapshot=_return_items_snapshot(return_request),
+                fee=RETURN_DROPOFF_FEE,
+                cod_amount=RETURN_REDELIVERY_BILL,
+            )
+    except IntegrityError:
+        return (
+            DeliveryMission.objects.filter(
+                return_request=return_request, kind="return_dropoff"
+            )
+            .exclude(status="cancelled")
+            .first(),
+            None,
+        )
+    return mission, None
+
+
+def cancel_mission(mission, reason):
+    """Close an open mission, telling any courier who held it. Used when a
+    customer cancels a return before the goods were collected."""
+    with transaction.atomic():
+        mission = DeliveryMission.objects.select_for_update().get(pk=mission.pk)
+        if mission.status != "open":
+            return mission
+        for claim in mission.claims.select_for_update().filter(status__in=ACTIVE):
+            _end_claim(claim, "cancelled", revert=False)
+            _notify(claim.courier, f"Mission #{mission.pk} was cancelled: {reason}")
+        mission.status = "cancelled"
+        mission.save(update_fields=["status"])
+    return mission
+
+
 def advance_order_if_ready(order):
     """Once every non-cancelled StoreOrder is 'At Warehouse', open a
     warehouse packing task. The warehouse -> shopper mission is created
@@ -401,9 +534,12 @@ def release_expired_claims():
     release_expired_delivery_claims command."""
     now = timezone.now()
     ids = list(
-        DeliveryClaim.objects.filter(status__in=ACTIVE, deadline__lte=now).values_list(
-            "id", flat=True
-        )
+        DeliveryClaim.objects.filter(status__in=ACTIVE, deadline__lte=now)
+        # A courier who already holds a customer's return keeps the mission:
+        # reopening it would send the next courier to collect an item that is
+        # no longer there. Staff can still force-release it.
+        .exclude(status="picked_up", mission__kind__in=RETURN_KINDS)
+        .values_list("id", flat=True)
     )
     released = 0
     for claim_id in ids:
@@ -521,6 +657,10 @@ def mark_picked_up(*, claim_id, user):
                 f"arrives, give them this confirmation code: {mission.confirmation_code}",
                 sender=user,
             )
+    elif mission.kind in RETURN_KINDS:
+        from returns import services as returns_services  # lazy: import cycle
+
+        returns_services.on_mission_picked_up(mission, user)
     return claim, None
 
 
@@ -546,7 +686,9 @@ def complete_claim(*, claim_id, user, code="", cash_collected=False):
         left = MAX_CODE_ATTEMPTS - claim.code_attempts
         return None, f"That confirmation code is incorrect ({left} attempt(s) left)."
 
-    collects_cash = mission.kind == "dropoff" and mission.cod_amount > 0
+    collects_cash = (
+        mission.kind in CASH_KINDS and mission.cod_amount > 0
+    )
     if collects_cash and not cash_collected:
         return None, f"Confirm you collected {mission.cod_amount} in cash first."
 
@@ -563,8 +705,12 @@ def complete_claim(*, claim_id, user, code="", cash_collected=False):
 
     if mission.kind == "pickup":
         _finish_pickup(mission, user)
-    else:
+    elif mission.kind == "dropoff":
         _finish_dropoff(mission, user)
+    else:
+        from returns import services as returns_services  # lazy: import cycle
+
+        returns_services.on_mission_completed(mission, claim, user)
     return claim, None
 
 

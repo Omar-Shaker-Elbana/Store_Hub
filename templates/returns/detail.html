@@ -1,0 +1,23 @@
+{% extends "returns/_base.html" %}
+{% block title %}Return #{{ ret.id }}{% endblock %}
+{% block content %}
+  <div class="page-head">
+    <h1>Return #{{ ret.id }}</h1>
+    <p class="head-sub">{{ ret.quantity }} &times; {{ ret.product_name }} from {{ ret.store.name }}</p>
+  </div>
+  <div class="card">
+    <h3><span class="pill">{{ ret.get_status_display }}</span></h3>
+    {% if is_customer and ret.status == "requested" %}
+      <p>A courier will collect the item. {% if ret.pickup_fee %}Have <strong>${{ ret.pickup_fee|floatformat:2 }}</strong> in cash ready for pickup.{% endif %}</p>
+    {% endif %}
+    {% if code %}<p>Give the courier this confirmation code: <strong>{{ code }}</strong>. Re-delivery fee in cash: <strong>${{ ret.redelivery_fee|floatformat:2 }}</strong>.</p>{% endif %}
+    <p>Item value: ${{ ret.amount|floatformat:2 }}</p>
+    {% if ret.refund_amount %}<p>Refunded to wallet: <strong>${{ ret.refund_amount|floatformat:2 }}</strong></p>{% endif %}
+    {% if ret.reason %}<p class="muted">Reason: {{ ret.reason }}</p>{% endif %}
+    {% if ret.decision_note %}<p>Note from the store: {{ ret.decision_note }}</p>{% endif %}
+    <p class="muted">Filed {{ ret.created_at|date:"M j, Y H:i" }}{% if ret.received_at %}. Received {{ ret.received_at|date:"M j, H:i" }}{% endif %}{% if ret.decided_at %}. Decided {{ ret.decided_at|date:"M j, H:i" }}{% endif %}</p>
+    {% if is_customer and ret.status == "requested" %}
+      <form method="post" action="{% url 'returns:cancel_return' ret.id %}">{% csrf_token %}<button class="btn btn-ghost">Cancel return</button></form>
+    {% endif %}
+  </div>
+{% endblock %}

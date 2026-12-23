@@ -17,6 +17,19 @@ COURIER_TRIP_FEE = Decimal("20.00")
 # Pay per package a warehouse worker packs (one package per order).
 WAREHOUSE_PACK_FEE = Decimal("10.00")
 
+# Pay per ITEM (unit) a store helper/manager checks when a customer's return
+# reaches the store. Paid by the platform the moment the verdict is recorded.
+RETURN_CHECK_FEE_PER_ITEM = Decimal("0.50")
+
+# What a customer is billed when their return is rejected and the item has to
+# be driven back to them. Collected in cash by the courier on that trip, and
+# set equal to what the courier is paid for it so the platform nets zero.
+RETURN_REDELIVERY_FEE = COURIER_TRIP_FEE
+
+# What a customer pays, in cash, to the courier who collects a return. Charged
+# whatever the verdict, so the platform never pays for that trip itself.
+RETURN_PICKUP_CHARGE = COURIER_TRIP_FEE
+
 CENT = Decimal("0.01")
 
 
@@ -43,3 +56,9 @@ def shipping_fee(store_count):
     if not store_count or store_count < 1:
         return money(0)
     return money(COURIER_TRIP_FEE * (store_count + 1) + WAREHOUSE_PACK_FEE)
+
+
+def return_check_fee(item_count):
+    """What the platform pays a store helper for inspecting `item_count`
+    returned items (0.50 each)."""
+    return money(RETURN_CHECK_FEE_PER_ITEM * int(item_count or 0))

@@ -1,0 +1,17 @@
+{% extends "returns/_base.html" %}
+{% block title %}Store returns{% endblock %}
+{% block content %}
+  <div class="page-head"><h1>All returns</h1><p class="head-sub">{{ store.name }}. <a href="{% url 'returns:inspection_pool' store.id %}">Back to inspections</a></p></div>
+  <div class="card table-scroll">
+    <table>
+      <thead><tr><th>Return</th><th>Item</th><th>Status</th><th class="r">Value</th><th>Filed</th></tr></thead>
+      <tbody>
+        {% for r in returns %}
+          <tr><td><a href="{% url 'returns:return_detail' r.id %}">#{{ r.id }}</a></td><td>{{ r.quantity }} &times; {{ r.product_name }}</td><td><span class="pill">{{ r.get_status_display }}</span></td><td class="r">${{ r.amount|floatformat:2 }}</td><td class="muted">{{ r.created_at|date:"M j, Y" }}</td></tr>
+        {% empty %}
+          <tr><td colspan="5" class="empty-row">No returns yet.</td></tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+{% endblock %}

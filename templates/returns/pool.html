@@ -1,0 +1,43 @@
+{% extends "returns/_base.html" %}
+{% block title %}Return inspections{% endblock %}
+{% block content %}
+  <div class="page-head">
+    <h1>Return inspections</h1>
+    <p class="head-sub">{{ store.name }}. You earn $0.50 for each item you check. <a href="{% url 'returns:store_returns' store.id %}">All returns</a></p>
+  </div>
+
+  {% if incoming %}
+    <div class="card">
+      <h3>On the way</h3>
+      <p class="sub">Read the code to the courier when they hand the item over.</p>
+      {% for row in incoming %}
+        <p>#{{ row.return_request.id }}: {{ row.return_request.quantity }} &times; {{ row.return_request.product_name }}, code <strong>{{ row.confirmation_code }}</strong></p>
+      {% endfor %}
+    </div>
+  {% endif %}
+
+  {% for c in claims %}
+    <div class="card">
+      <h3>Inspecting #{{ c.return_request.id }}: {{ c.return_request.quantity }} &times; {{ c.return_request.product_name }}</h3>
+      <p class="sub">Finish by {{ c.deadline|date:"M j, H:i" }}.{% if c.return_request.reason %} Customer's reason: {{ c.return_request.reason }}{% endif %}</p>
+      <form method="post" action="{% url 'returns:finish_inspection' c.id %}" class="withdraw-row">
+        {% csrf_token %}
+        <input name="note" maxlength="500" placeholder="Note (required to reject)" style="flex:1;min-width:220px;padding:11px;border:1px solid var(--border);border-radius:10px">
+        <button class="btn" name="decision" value="accepted">Accept and refund</button>
+        <button class="btn btn-ghost" name="decision" value="rejected">Reject</button>
+      </form>
+      <form method="post" action="{% url 'returns:release_claim' c.id %}" style="margin-top:10px">{% csrf_token %}<button class="btn btn-ghost">Release</button></form>
+    </div>
+  {% endfor %}
+
+  <div class="card">
+    <h3>Waiting for inspection</h3>
+    {% for r in available %}
+      <form method="post" action="{% url 'returns:claim_return' store.id r.id %}" style="display:flex;justify-content:space-between;gap:12px;align-items:center;padding:8px 0">
+        {% csrf_token %}<span>#{{ r.id }}: {{ r.quantity }} &times; {{ r.product_name }}</span><button class="btn">Claim</button>
+      </form>
+    {% empty %}
+      <p class="empty-row">Nothing is waiting. Returns appear here once a courier delivers them.</p>
+    {% endfor %}
+  </div>
+{% endblock %}

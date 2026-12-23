@@ -198,6 +198,7 @@
   </a>
   <div class="nav-links">
     <a href="{% url 'home' %}">Home</a>
+    {% if is_store_member %}<a href="{% url 'returns:inspection_pool' store.id %}">Returns</a>{% endif %}
     <a href="{% url 'profile' %}">Profile</a>
   </div>
 </nav>
