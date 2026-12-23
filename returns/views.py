@@ -15,6 +15,7 @@ from delivery.models import DeliveryClaim
 from merchant_interface.models import Store
 from orders.models import OrderItem
 from payments import services as payments_services
+from payments.rates import RETURN_PICKUP_CHARGE
 
 from . import services
 from .models import ReturnClaim, ReturnRequest
@@ -64,6 +65,16 @@ def serialize_return(ret, *, include_missions=False):
         "unit_price": _money(ret.unit_price),
         "amount": _money(ret.amount),
         "reason": ret.reason,
+        "reason_code": ret.reason_code,
+        "reason_label": ret.get_reason_code_display(),
+        "seller_at_fault": ret.seller_at_fault,
+        "fee_deducted": _money(ret.fee_deducted),
+        "can_appeal": ret.can_appeal,
+        "appeal_deadline": ret.appeal_deadline.isoformat() if ret.appeal_deadline else None,
+        "appealed_at": ret.appealed_at.isoformat() if ret.appealed_at else None,
+        "appeal_note": ret.appeal_note,
+        "appeal_outcome": ret.appeal_outcome,
+        "appeal_response": ret.appeal_response,
         "status": ret.status,
         "status_label": ret.get_status_display(),
         "decision": ret.decision,
@@ -117,6 +128,7 @@ def file_return(request, order_item_id):
         user=request.user,
         quantity=request.POST.get("quantity", 1),
         reason=request.POST.get("reason", ""),
+        reason_code=request.POST.get("reason_code") or "changed_mind",
     )
     if _wants_html(request):
         if not error:
@@ -148,10 +160,13 @@ def my_returns(request):
 @login_required
 @require_GET
 def return_detail(request, return_id):
-    """Visible to the customer who filed it and to members of the store."""
+    """Visible to the customer who filed it, members of the store and
+    platform staff."""
     ret = get_object_or_404(ReturnRequest.objects.select_related("store"), pk=return_id)
-    if ret.customer_id != request.user.id and not services.is_store_member(
-        request.user, ret.store
+    if (
+        ret.customer_id != request.user.id
+        and not request.user.is_superuser
+        and not services.is_store_member(request.user, ret.store)
     ):
         return _deny(request, "Return not found.", 404)
     data = serialize_return(ret, include_missions=True)
@@ -208,6 +223,13 @@ def inspection_pool(request, store_id):
     )
     available = services.inspection_pool(store, user=request.user)
     if _wants_html(request):
+        held = [
+            r
+            for r in ReturnRequest.objects.filter(
+                store=store, status__in=("rejected", "appealed")
+            ).order_by("decided_at")
+            if r.status == "appealed" or r.can_appeal
+        ]
         return render(
             request,
             "returns/pool.html",
@@ -216,6 +238,8 @@ def inspection_pool(request, store_id):
                 "available": available,
                 "claims": mine,
                 "incoming": services.incoming_returns(store),
+                "held": held,
+                "trip_fee": RETURN_PICKUP_CHARGE,
             },
         )
     return _ok(
@@ -249,14 +273,15 @@ def finish_inspection(request, claim_id):
         .first()
     )
     back = ("returns:inspection_pool", store_id) if store_id else ("home",)
-    if decision not in ("accepted", "rejected"):
+    if decision not in ("accepted", "accepted_no_fault", "rejected"):
         if _wants_html(request):
             return _done(request, "Choose accept or reject.", "", *back)
-        return _fail("decision must be 'accepted' or 'rejected'.")
+        return _fail("decision must be 'accepted', 'accepted_no_fault' or 'rejected'.")
     claim, error = services.finish_inspection(
         claim_id=claim_id,
         user=request.user,
-        accepted=decision == "accepted",
+        accepted=decision != "rejected",
+        no_fault=decision == "accepted_no_fault",
         note=request.POST.get("note", ""),
     )
     if _wants_html(request):
@@ -319,3 +344,75 @@ def store_returns(request, store_id):
         return render(request, "returns/store_returns.html",
                       {"store": store, "returns": returns})
     return _ok(returns=[serialize_return(r) for r in returns])
+
+
+# ---------------------------------------------------------------------------
+# Appeals
+# ---------------------------------------------------------------------------
+
+
+@login_required
+@require_POST
+def file_appeal(request, return_id):
+    ret, error = services.file_appeal(
+        return_id=return_id, user=request.user, note=request.POST.get("note", "")
+    )
+    if _wants_html(request):
+        return _done(request, error, "Appeal sent. StoreHub will decide.",
+                     "returns:return_detail", return_id)
+    if error:
+        return _fail(error)
+    return _ok(**{"return": serialize_return(ret)})
+
+
+@login_required
+@require_POST
+def waive_appeal(request, return_id):
+    ret, error = services.waive_appeal(return_id=return_id, user=request.user)
+    if _wants_html(request):
+        return _done(request, error, "Done. A courier will bring the item back.",
+                     "returns:return_detail", return_id)
+    if error:
+        return _fail(error)
+    return _ok(**{"return": serialize_return(ret)})
+
+
+@login_required
+@require_GET
+def appeals(request):
+    """Platform staff: appeals waiting for a ruling, and recent rulings."""
+    if not request.user.is_superuser:
+        return _deny(request, "Only platform staff can see appeals.", 403)
+    base = ReturnRequest.objects.select_related("store", "customer", "inspected_by")
+    pending = list(
+        base.filter(appealed_at__isnull=False, appeal_outcome="").order_by("appealed_at")
+    )
+    if _wants_html(request):
+        for ret in pending:
+            ret.options = (
+                services.appeal_options(ret)
+                if services.can_decide_appeal(request.user, ret)
+                else []
+            )
+        decided = base.exclude(appeal_outcome="").order_by("-appeal_decided_at")[:25]
+        return render(request, "returns/appeals.html",
+                      {"pending": pending, "decided": decided})
+    return _ok(appeals=[serialize_return(r) for r in pending])
+
+
+@login_required
+@require_POST
+def decide_appeal(request, return_id):
+    ret, error = services.decide_appeal(
+        return_id=return_id,
+        user=request.user,
+        ruling=request.POST.get("ruling", ""),
+        response=request.POST.get("response", ""),
+    )
+    if _wants_html(request):
+        if not request.user.is_superuser:
+            return _deny(request, error, 403)
+        return _done(request, error, "Ruling recorded.", "returns:appeals")
+    if error:
+        return _fail(error, 403 if not request.user.is_superuser else 400)
+    return _ok(**{"return": serialize_return(ret)})

@@ -18,6 +18,10 @@ RETURN_WINDOW_DAYS = 14
 # fulfillment gives them on an order.
 CLAIM_DURATION = timedelta(hours=24)
 
+# How long a customer has to appeal a store's decision to the platform. A
+# rejected item stays at the store for this long before it is sent back.
+APPEAL_WINDOW = timedelta(days=3)
+
 
 class ReturnRequest(models.Model):
     """A customer sending some (or all) units of one ordered item back.
@@ -27,16 +31,26 @@ class ReturnRequest(models.Model):
         requested  --courier takes it from the customer to the merchant-->
         received   --a store helper/manager inspects it (work pool)-->
             refunded  (good: the customer's money goes to their wallet)
-            rejected  (bad: a courier takes it back; the customer pays the
-                       re-delivery fee in cash) --> returned
+            rejected  (bad: held at the store for APPEAL_WINDOW, then a
+                       courier takes it back and the customer pays in cash)
+                       --> returned
+                |
+                `-- appealed  (the customer asked the platform to decide)
+                        --> refunded, or back to rejected --> returned
         cancelled  (customer changed their mind before the courier had it)
+
+    Who pays for the trip to the store depends on the reason. A change of
+    mind: the customer, in cash at pickup. A fault of the seller's: the store,
+    once it (or the platform) agrees; the customer pays nothing up front. If
+    the fault claim turns out to be wrong, the customer pays after all.
     """
 
     STATUS_CHOICES = (
         ("requested", "Waiting for pickup"),
         ("received", "At the merchant, waiting for inspection"),
         ("refunded", "Accepted — refunded"),
-        ("rejected", "Rejected — being sent back"),
+        ("rejected", "Rejected by the store"),
+        ("appealed", "Under appeal"),
         ("returned", "Rejected — sent back to customer"),
         ("cancelled", "Cancelled"),
     )
@@ -47,7 +61,19 @@ class ReturnRequest(models.Model):
     # A return in one of these states still "uses up" its units: they cannot
     # be returned a second time. (A rejected return keeps its units spent: the
     # merchant judged the item unreturnable and it went back to the customer.)
-    OPEN_STATUSES = ("requested", "received", "rejected")
+    OPEN_STATUSES = ("requested", "received", "rejected", "appealed")
+
+    REASON_CHOICES = (
+        ("damaged", "It arrived damaged or defective"),
+        ("wrong_item", "I got the wrong item"),
+        ("not_as_described", "It isn't as described"),
+        ("changed_mind", "I changed my mind"),
+    )
+    SELLER_FAULT_REASONS = ("damaged", "wrong_item", "not_as_described")
+    APPEAL_OUTCOME_CHOICES = (
+        ("upheld", "The store's decision stands"),
+        ("overturned", "Decided in the customer's favour"),
+    )
 
     order = models.ForeignKey(Order, on_delete=models.CASCADE, related_name="returns")
     store_order = models.ForeignKey(
@@ -66,6 +92,10 @@ class ReturnRequest(models.Model):
     unit_price = models.DecimalField(max_digits=10, decimal_places=2)
     quantity = models.PositiveIntegerField()
 
+    reason_code = models.CharField(
+        max_length=16, choices=REASON_CHOICES, default="changed_mind"
+    )
+    # The customer's own description.
     reason = models.TextField(blank=True, max_length=500)
     status = models.CharField(max_length=10, choices=STATUS_CHOICES, default="requested")
 
@@ -92,6 +122,30 @@ class ReturnRequest(models.Model):
         max_digits=8, decimal_places=2, default=Decimal("0.00")
     )
 
+    # Set with the verdict: who was responsible for the return.
+    seller_at_fault = models.BooleanField(null=True, blank=True)
+    # Return-trip fee taken out of the refund (the fault claim didn't hold).
+    fee_deducted = models.DecimalField(
+        max_digits=8, decimal_places=2, default=Decimal("0.00")
+    )
+
+    # The customer's appeal to the platform.
+    appeal_deadline = models.DateTimeField(null=True, blank=True)
+    appeal_note = models.CharField(max_length=500, blank=True)
+    appealed_at = models.DateTimeField(null=True, blank=True)
+    appeal_outcome = models.CharField(
+        max_length=10, choices=APPEAL_OUTCOME_CHOICES, blank=True
+    )
+    appeal_response = models.CharField(max_length=500, blank=True)
+    appeal_decided_by = models.ForeignKey(
+        User,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="decided_return_appeals",
+    )
+    appeal_decided_at = models.DateTimeField(null=True, blank=True)
+
     created_at = models.DateTimeField(auto_now_add=True)
     received_at = models.DateTimeField(null=True, blank=True)
     decided_at = models.DateTimeField(null=True, blank=True)
@@ -117,6 +171,25 @@ class ReturnRequest(models.Model):
     @property
     def is_open(self):
         return self.status in self.OPEN_STATUSES
+
+    @property
+    def claims_seller_fault(self):
+        return self.reason_code in self.SELLER_FAULT_REASONS
+
+    @property
+    def appeal_pending(self):
+        return self.appealed_at is not None and not self.appeal_outcome
+
+    @property
+    def can_appeal(self):
+        """A rejection, or a fee taken out of a refund, not yet appealed."""
+        if self.appealed_at or not self.appeal_deadline:
+            return False
+        if self.status != "rejected" and not (
+            self.status == "refunded" and self.fee_deducted
+        ):
+            return False
+        return timezone.now() < self.appeal_deadline
 
 
 class ReturnClaim(models.Model):

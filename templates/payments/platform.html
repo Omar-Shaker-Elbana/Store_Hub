@@ -4,6 +4,7 @@
 {% block nav %}
   <a href="{% url 'payments:wallet' %}">My Wallet</a>
   <a href="{% url 'payments:platform' %}" class="active">Platform</a>
+  <a href="{% url 'returns:appeals' %}">Appeals{% if pending_appeals %} ({{ pending_appeals }}){% endif %}</a>
   <a href="{% url 'admin:index' %}">Admin</a>
 {% endblock %}
 
@@ -46,7 +47,7 @@
       Couriers ($20 per trip) and warehouse workers ($10 per package) are paid from this account the moment they finish.
       The shopper pays a delivery &amp; handling fee equal to exactly those costs ($20 &times; (stores + 1) + $10), collected with the order's cash on delivery.
       So every delivered order leaves this account with its 1% fee; orders still in transit cause short-lived advances.
-      Customers pay the courier trips on returns. An accepted return still costs this account the inspection pay, the 1% fee handed back and any refund the store's treasury can't cover, which the store repays from its next sales. A refused or failed delivery collects no cash, so its courier trips and packing are a loss.
+      On returns, the customer pays the courier trips for a change of mind, and the store pays for collecting an item that was at fault. An accepted return still costs this account the inspection pay, the 1% fee handed back and any refund the store's treasury can't cover, which the store repays from its next sales. A refused or failed delivery collects no cash, so its courier trips and packing are a loss.
     </p>
   </div>
 

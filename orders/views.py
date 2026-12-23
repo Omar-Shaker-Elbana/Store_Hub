@@ -270,8 +270,9 @@ def past_order(request, order_id):
         user=request.user,
     )
 
-    from payments.rates import RETURN_PICKUP_CHARGE
+    from payments.rates import RETURN_PICKUP_CHARGE, RETURN_REDELIVERY_FEE
     from returns import services as returns_services
+    from returns.models import APPEAL_WINDOW, ReturnRequest
 
     window_closed = returns_services.window_closed(order)
     store_orders = list(order.store_orders.all())
@@ -293,5 +294,10 @@ def past_order(request, order_id):
             "store_orders": store_orders,
             "window_closed": window_closed,
             "pickup_charge": RETURN_PICKUP_CHARGE,
+            "redelivery_fee": RETURN_REDELIVERY_FEE,
+            "both_trips": RETURN_PICKUP_CHARGE + RETURN_REDELIVERY_FEE,
+            "appeal_days": APPEAL_WINDOW.days,
+            "return_reasons": ReturnRequest.REASON_CHOICES,
+            "fault_reasons": ReturnRequest.SELLER_FAULT_REASONS,
         },
     )

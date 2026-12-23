@@ -8,6 +8,7 @@ from django.shortcuts import redirect, render
 from django.utils import timezone
 
 from merchant_interface.models import Store
+from returns.models import ReturnRequest
 
 from . import services
 from .models import OrderSettlement, PayrollRun
@@ -82,6 +83,9 @@ def platform(request):
         "warehouse_total": services.warehouse_worker_payouts(),
         "recent_payrolls": PayrollRun.objects.select_related("store")[:10],
         "now": timezone.now(),
+        "pending_appeals": ReturnRequest.objects.filter(
+            appealed_at__isnull=False, appeal_outcome=""
+        ).count(),
     }
     return render(request, "payments/platform.html", context)
 

@@ -11,7 +11,7 @@
             <td><a href="{% url 'returns:return_detail' r.id %}">#{{ r.id }}</a></td>
             <td>{{ r.quantity }} &times; {{ r.product_name }}</td>
             <td>{{ r.store.name }}</td>
-            <td><span class="pill">{{ r.get_status_display }}</span></td>
+            <td><span class="pill">{{ r.get_status_display }}</span>{% if r.can_appeal %} <a href="{% url 'returns:return_detail' r.id %}"><strong>Appeal</strong></a>{% endif %}</td>
             <td class="r">${{ r.amount|floatformat:2 }}</td>
           </tr>
         {% empty %}

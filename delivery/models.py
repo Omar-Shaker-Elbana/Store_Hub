@@ -7,7 +7,7 @@ from django.utils import timezone
 
 from merchant_interface.models import Store
 from orders.models import Order, StoreOrder
-from payments.rates import COURIER_TRIP_FEE, RETURN_REDELIVERY_FEE
+from payments.rates import COURIER_TRIP_FEE
 from warehouse.models import Warehouse
 
 User = settings.AUTH_USER_MODEL
@@ -27,8 +27,6 @@ COD_REFUSAL_WINDOW = timedelta(days=90)
 # Returns: customer -> merchant, and (rejected returns) merchant -> customer.
 RETURN_PICKUP_FEE = COURIER_TRIP_FEE
 RETURN_DROPOFF_FEE = COURIER_TRIP_FEE
-# The customer is billed this on a rejected return's trip back (cash).
-RETURN_REDELIVERY_BILL = RETURN_REDELIVERY_FEE
 
 # Mission kinds that are part of a return, not of an outgoing order.
 RETURN_KINDS = ("return_pickup", "return_dropoff")
@@ -153,6 +151,9 @@ class DeliveryMission(models.Model):
 
     created_at = models.DateTimeField(auto_now_add=True)
     completed_at = models.DateTimeField(null=True, blank=True)
+    # Couriers can't see or claim the mission before this (empty = right away).
+    # Used to keep a rejected return at the store while it can be appealed.
+    available_at = models.DateTimeField(null=True, blank=True)
 
     class Meta:
         ordering = ["created_at"]

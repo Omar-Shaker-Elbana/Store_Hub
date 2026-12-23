@@ -590,11 +590,14 @@ class AcceptedReturnTests(ReturnsTestCase):
 
 class RejectedReturnTests(ReturnsTestCase):
     def reject(self, ret, note="Used and damaged"):
+        """Reject, then the customer gives up the appeal so the trip back opens."""
         user = self.make_staff(ret.store)
         claim = self.claim_inspection(ret, user)
         result, error = services.finish_inspection(
             claim_id=claim.pk, user=user, accepted=False, note=note
         )
+        self.assertIsNone(error)
+        _, error = services.waive_appeal(return_id=ret.pk, user=ret.customer)
         self.assertIsNone(error)
         ret.refresh_from_db()
         return result, user
@@ -880,6 +883,7 @@ class ReturnViewTests(ReturnsTestCase):
         user = self.make_staff(ret.store)
         claim = self.claim_inspection(ret, user)
         services.finish_inspection(claim_id=claim.pk, user=user, accepted=False, note="Broken")
+        services.waive_appeal(return_id=ret.pk, user=self.shopper)
         mission = DeliveryMission.objects.get(return_request=ret, kind="return_dropoff")
         self.client.force_login(self.shopper)
         url = reverse("returns:return_detail", args=[ret.pk])

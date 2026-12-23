@@ -20,7 +20,7 @@ class ReturnRequestAdmin(admin.ModelAdmin):
         "id", "order", "store", "customer", "product_name", "quantity",
         "status", "decision", "refund_amount", "created_at",
     )
-    list_filter = ("status", "decision", "store")
+    list_filter = ("status", "decision", "reason_code", "appeal_outcome", "store")
     search_fields = ("id", "order__id", "customer__email", "product_name")
     # Money and status are driven by the services; don't edit them by hand.
     readonly_fields = [

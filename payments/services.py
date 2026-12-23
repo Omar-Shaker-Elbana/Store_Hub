@@ -20,6 +20,7 @@ from returns.models import RETURN_WINDOW_DAYS, ReturnRequest
 from .models import Account, LedgerEntry, OrderSettlement, PayrollRun
 from .rates import (
     CENT,
+    RETURN_PICKUP_CHARGE,
     WAREHOUSE_PACK_FEE,
     money,
     platform_fee,
@@ -265,6 +266,73 @@ def refund_return(return_request):
     )
 
 
+def _post_trip_fee(account, amount, description, ref, return_request):
+    return _post(
+        account,
+        amount,
+        "return_fee",
+        description,
+        order_id=return_request.order_id,
+        store_id=return_request.store_id,
+        ref=ref,
+    )
+
+
+@transaction.atomic
+def charge_store_return_trip(return_request):
+    """The item was at fault, so the store pays for the trip that brought it
+    back (the platform has already paid the courier). Whatever the treasury
+    can't cover becomes debt, like a refund shortfall. Idempotent."""
+    amount = RETURN_PICKUP_CHARGE
+    ref = f"return_trip_store:{return_request.pk}"
+    platform = _lock(platform_account())
+    treasury = _lock(store_account(return_request.store))
+    if _already_paid(platform, "return_fee", ref):
+        return
+    from_store = max(min(amount, treasury.balance), ZERO)
+    if amount > from_store:
+        treasury.debt += amount - from_store
+        treasury.save(update_fields=["debt"])
+    if from_store > 0:
+        text = f"Return trip for faulty item: return #{return_request.pk}"
+        _post_trip_fee(treasury, -from_store, text, ref, return_request)
+        _post_trip_fee(platform, from_store, text, ref, return_request)
+
+
+@transaction.atomic
+def deduct_return_trip_fee(return_request):
+    """The fault claim didn't hold up, so the customer pays for the trip after
+    all, out of the refund they were just given (never more than it).
+    Returns the amount taken."""
+    ref = f"return_trip_deduct:{return_request.pk}"
+    platform = _lock(platform_account())
+    wallet = _lock(user_account(return_request.customer))
+    if _already_paid(wallet, "return_fee", ref):
+        return ZERO
+    amount = min(RETURN_PICKUP_CHARGE, money(return_request.amount), wallet.balance)
+    if amount <= 0:
+        return ZERO
+    text = f"Return trip fee: return #{return_request.pk}"
+    _post_trip_fee(wallet, -amount, text, ref, return_request)
+    _post_trip_fee(platform, amount, text, ref, return_request)
+    return amount
+
+
+@transaction.atomic
+def give_back_return_trip_fee(return_request):
+    """An appeal showed the item was at fault: the customer gets the deducted
+    trip fee back (charge the store separately)."""
+    amount = money(return_request.fee_deducted)
+    ref = f"return_trip_undo:{return_request.pk}"
+    platform = _lock(platform_account())
+    wallet = _lock(user_account(return_request.customer))
+    if amount <= 0 or _already_paid(wallet, "return_fee", ref):
+        return
+    text = f"Return trip fee given back after appeal: return #{return_request.pk}"
+    _post_trip_fee(platform, -amount, text, ref, return_request)
+    _post_trip_fee(wallet, amount, text, ref, return_request)
+
+
 @transaction.atomic
 def record_return_pickup_fee(return_request, amount):
     """Book the cash the courier collected when picking up a return."""
@@ -417,7 +485,7 @@ def settle_order(order_id):
                     account,
                     amount,
                     "debt_repayment",
-                    f"{store} repays an earlier refund from order #{order.pk}",
+                    f"{store} repays an earlier refund or return fee from order #{order.pk}",
                     order_id=order.pk,
                     store_id=store.pk,
                     ref=ref,
@@ -448,8 +516,24 @@ def settle_order(order_id):
 # Earnings held until they can no longer be refunded
 # ---------------------------------------------------------------------------
 
-# A return in one of these states can still end in a refund.
-REFUNDABLE_RETURN_STATUSES = ("requested", "received")
+def _unsettled_returns(store, now):
+    """Returns that can still cost the store money: waiting for a verdict or
+    for the platform, or still open to appeal."""
+    appealable = Q(appealed_at__isnull=True, appeal_deadline__gt=now)
+    pending = Q(appealed_at__isnull=False, appeal_outcome="")
+    return ReturnRequest.objects.filter(store=store).filter(
+        Q(status__in=("requested", "received", "appealed"))
+        | (Q(status="rejected") & appealable)
+        | (Q(status="refunded", fee_deducted__gt=0) & (appealable | pending))
+    )
+
+
+def _store_exposure(ret):
+    """What the store would pay if this return went against it."""
+    trip = RETURN_PICKUP_CHARGE if ret.claims_seller_fault else ZERO
+    if ret.status == "refunded":  # already refunded; only the trip is in doubt
+        return trip
+    return ret.amount - platform_fee(ret.amount) + trip
 
 
 def _return_window():
@@ -460,7 +544,7 @@ def held_earnings(store, balance, now=None, delivered_before=None):
     """The part of a treasury `balance` that may not be paid out yet.
 
     A delivered order's money is held while its return window is open. After
-    that, only the value of returns still waiting for a verdict stays held.
+    that, only what returns and appeals could still cost stays held.
     `delivered_before` (a date) limits the answer to orders delivered before it.
     """
     now = now or timezone.now()
@@ -474,7 +558,7 @@ def held_earnings(store, balance, now=None, delivered_before=None):
         StoreOrder.objects.filter(
             store=store, status="Delivered", order__settlement__isnull=False
         )
-        .filter(in_window | Q(returns__status__in=REFUNDABLE_RETURN_STATUSES))
+        .filter(in_window | Q(returns__in=_unsettled_returns(store, now)))
         .select_related("order", "order__settlement")
         .distinct()
     )
@@ -500,10 +584,8 @@ def held_earnings(store, balance, now=None, delivered_before=None):
         .annotate(total=Sum("amount"))
     )
     pending = {}
-    for ret in ReturnRequest.objects.filter(
-        store=store, status__in=REFUNDABLE_RETURN_STATUSES
-    ):
-        value = ret.amount - platform_fee(ret.amount)
+    for ret in _unsettled_returns(store, now):
+        value = _store_exposure(ret)
         pending[ret.store_order_id] = pending.get(ret.store_order_id, ZERO) + value
 
     total = ZERO

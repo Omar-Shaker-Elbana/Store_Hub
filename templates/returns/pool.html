@@ -16,14 +16,35 @@
     </div>
   {% endif %}
 
+  {% if held %}
+    <div class="card">
+      <h3>Keep these aside</h3>
+      <p class="sub">Rejected items stay with you while the customer can appeal. A courier collects them afterwards unless StoreHub rules otherwise.</p>
+      {% for r in held %}
+        <p><a href="{% url 'returns:return_detail' r.id %}">#{{ r.id }}</a>: {{ r.quantity }} &times; {{ r.product_name }}. {% if r.status == "appealed" %}Under appeal.{% else %}Appeal open until {{ r.appeal_deadline|date:"M j, H:i" }}.{% endif %}</p>
+      {% endfor %}
+    </div>
+  {% endif %}
+
   {% for c in claims %}
     <div class="card">
       <h3>Inspecting #{{ c.return_request.id }}: {{ c.return_request.quantity }} &times; {{ c.return_request.product_name }}</h3>
-      <p class="sub">Finish by {{ c.deadline|date:"M j, H:i" }}.{% if c.return_request.reason %} Customer's reason: {{ c.return_request.reason }}{% endif %}</p>
+      <p class="sub">Finish by {{ c.deadline|date:"M j, H:i" }}. Customer's reason: {{ c.return_request.get_reason_code_display }}{% if c.return_request.reason %}. {{ c.return_request.reason }}{% endif %}</p>
+      {% if c.return_request.claims_seller_fault %}
+        <p class="sub">The customer says the item is at fault. If you agree, the store pays the ${{ trip_fee|floatformat:2 }} return trip. If it's fine, the fee comes out of their refund. They can appeal that or a rejection.</p>
+      {% endif %}
       <form method="post" action="{% url 'returns:finish_inspection' c.id %}" class="withdraw-row">
         {% csrf_token %}
-        <input name="note" maxlength="500" placeholder="Note (required to reject)" style="flex:1;min-width:220px;padding:11px;border:1px solid var(--border);border-radius:10px">
-        <button class="btn" name="decision" value="accepted">Accept and refund</button>
+        {# Stops Enter in the note from picking a verdict. #}
+        <button type="submit" disabled hidden></button>
+        {% if c.return_request.claims_seller_fault %}
+          <input name="note" maxlength="500" class="control grow" placeholder="Note (required unless you accept the fault)" aria-label="Note">
+          <button class="btn" name="decision" value="accepted">Accept, item is at fault</button>
+          <button class="btn btn-ghost" name="decision" value="accepted_no_fault">Accept, item is fine</button>
+        {% else %}
+          <input name="note" maxlength="500" class="control grow" placeholder="Note (required to reject)" aria-label="Note">
+          <button class="btn" name="decision" value="accepted">Accept and refund</button>
+        {% endif %}
         <button class="btn btn-ghost" name="decision" value="rejected">Reject</button>
       </form>
       <form method="post" action="{% url 'returns:release_claim' c.id %}" style="margin-top:10px">{% csrf_token %}<button class="btn btn-ghost">Release</button></form>
@@ -34,7 +55,7 @@
     <h3>Waiting for inspection</h3>
     {% for r in available %}
       <form method="post" action="{% url 'returns:claim_return' store.id r.id %}" style="display:flex;justify-content:space-between;gap:12px;align-items:center;padding:8px 0">
-        {% csrf_token %}<span>#{{ r.id }}: {{ r.quantity }} &times; {{ r.product_name }}</span><button class="btn">Claim</button>
+        {% csrf_token %}<span>#{{ r.id }}: {{ r.quantity }} &times; {{ r.product_name }} <span class="muted">{{ r.get_reason_code_display }}</span></span><button class="btn">Claim</button>
       </form>
     {% empty %}
       <p class="empty-row">Nothing is waiting. Returns appear here once a courier delivers them.</p>

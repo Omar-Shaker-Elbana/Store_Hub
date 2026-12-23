@@ -22,12 +22,14 @@ WAREHOUSE_PACK_FEE = Decimal("10.00")
 RETURN_CHECK_FEE_PER_ITEM = Decimal("0.50")
 
 # What a customer is billed when their return is rejected and the item has to
-# be driven back to them. Collected in cash by the courier on that trip, and
+# be driven back to them (plus the unpaid collection trip if they had claimed a
+# fault). Collected in cash by the courier on that trip, and the base fee is
 # set equal to what the courier is paid for it so the platform nets zero.
 RETURN_REDELIVERY_FEE = COURIER_TRIP_FEE
 
-# What a customer pays, in cash, to the courier who collects a return. Charged
-# whatever the verdict, so the platform never pays for that trip itself.
+# What the trip that collects a return costs. Whoever is responsible pays it, so
+# the platform never does: the customer (cash at pickup) for a change of mind,
+# the store if the item was at fault.
 RETURN_PICKUP_CHARGE = COURIER_TRIP_FEE
 
 CENT = Decimal("0.01")

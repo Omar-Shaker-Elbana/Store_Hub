@@ -1,13 +1,20 @@
 """Customer returns, start to finish.
 
-    file_return            customer files a return -> pickup mission opens
+    file_return            customer files a return with a reason -> pickup
+                           mission opens (free for the customer if they say
+                           the item was at fault, else cash at pickup)
     (delivery app)         courier takes it customer -> merchant
     on_mission_completed   handover confirmed -> inspection joins the store's pool
     claim_return           a store helper/manager claims it (24h, exclusive)
     finish_inspection      verdict:
-        accepted -> customer is refunded into their wallet, stock goes back
-        rejected -> a mission goes into the delivery pool to take it back to
-                    the customer, who is billed the re-delivery fee in cash
+        accepted -> customer is refunded into their wallet. On a fault claim
+                    the inspector also says whether the item really was at
+                    fault: yes, the store pays the trip; no, the trip fee
+                    comes out of the refund
+        rejected -> the store holds the item for APPEAL_WINDOW, then a
+                    courier takes it back and the customer pays in cash
+    file_appeal            customer asks the platform to decide instead
+    decide_appeal          a superuser upholds or overturns the store
 
 Same conventions as fulfillment / delivery: every action returns
 ``(result, error_message)`` -- exactly one of the two is None.
@@ -16,8 +23,10 @@ Same conventions as fulfillment / delivery: every action returns
 import logging
 from datetime import timedelta
 
+from django.contrib.auth import get_user_model
 from django.db import transaction
 from django.utils import timezone
+from django.utils.formats import date_format
 
 from delivery import services as delivery_services
 from delivery.models import DeliveryClaim, DeliveryMission
@@ -28,7 +37,13 @@ from payments import services as payments_services
 from payments.rates import RETURN_PICKUP_CHARGE, RETURN_REDELIVERY_FEE, money, return_check_fee
 from products.models import Product
 
-from .models import CLAIM_DURATION, RETURN_WINDOW_DAYS, ReturnClaim, ReturnRequest
+from .models import (
+    APPEAL_WINDOW,
+    CLAIM_DURATION,
+    RETURN_WINDOW_DAYS,
+    ReturnClaim,
+    ReturnRequest,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -107,7 +122,7 @@ def window_closed(order):
 
 
 @transaction.atomic
-def file_return(*, order_item_id, user, quantity, reason=""):
+def file_return(*, order_item_id, user, quantity, reason="", reason_code="changed_mind"):
     """The customer files a return for `quantity` units of one ordered item.
     Opens the customer -> merchant pickup mission in the delivery pool.
     Returns (ReturnRequest, error)."""
@@ -152,9 +167,14 @@ def file_return(*, order_item_id, user, quantity, reason=""):
             "this return."
         )
 
+    if reason_code not in dict(ReturnRequest.REASON_CHOICES):
+        return None, "Choose why you're returning it."
+    at_fault = reason_code in ReturnRequest.SELLER_FAULT_REASONS
     reason = (reason or "").strip()
     if len(reason) > MAX_REASON_LENGTH:
         return None, f"Keep the reason under {MAX_REASON_LENGTH} characters."
+    if at_fault and not reason:
+        return None, "Describe what's wrong with the item."
 
     ret = ReturnRequest.objects.create(
         order=order,
@@ -165,23 +185,29 @@ def file_return(*, order_item_id, user, quantity, reason=""):
         product_name=(item.product.name if item.product_id else "Item") or "Item",
         unit_price=item.price_at_purchase,
         quantity=quantity,
+        reason_code=reason_code,
         reason=reason,
-        pickup_fee=RETURN_PICKUP_CHARGE,
+        pickup_fee=money(0) if at_fault else RETURN_PICKUP_CHARGE,
     )
     _, error = delivery_services.create_return_pickup_mission(ret)
     if error:  # pragma: no cover - pickup creation has no failure path today
         raise RuntimeError(error)
 
+    pay = (
+        "There's nothing to pay at pickup."
+        if at_fault
+        else f"Have ${ret.pickup_fee} in cash ready for the courier."
+    )
     _notify(
         user,
         f"Return #{ret.pk} filed: a courier will collect {quantity} x "
-        f"{ret.product_name} and take it to {ret.store.name}. Have "
-        f"${ret.pickup_fee} in cash ready for the courier.",
+        f"{ret.product_name} and take it to {ret.store.name}. {pay}",
     )
     _notify_store(
         ret.store,
         f"A customer is returning {quantity} x {ret.product_name} "
-        f"(order #{order.pk}). It will reach you for inspection soon.",
+        f"(order #{order.pk}, reason: {ret.get_reason_code_display()}). It will "
+        "reach you for inspection soon.",
         roles=("owner", "manager"),
         exclude_user=user,
     )
@@ -400,12 +426,14 @@ def _restock(item, quantity):
 
 
 @transaction.atomic
-def finish_inspection(*, claim_id, user, accepted, note=""):
+def finish_inspection(*, claim_id, user, accepted, note="", no_fault=False):
     """Record the merchant's verdict.
 
     The inspector is paid RETURN_CHECK_FEE_PER_ITEM per returned unit either
-    way. Accepted: refund the customer (wallet) and restock. Rejected: a note
-    is required, and a return_dropoff mission opens in the delivery pool.
+    way. Accepted: refund the customer (wallet) and restock. On a fault claim,
+    accepting means the store pays the return trip, unless `no_fault` says the
+    item was fine, in which case it comes out of the refund. Rejected: a note
+    is required, and the trip back opens once the appeal window has passed.
     """
     claim = (
         ReturnClaim.objects.select_for_update()
@@ -429,6 +457,8 @@ def finish_inspection(*, claim_id, user, accepted, note=""):
         return None, "Keep the note under 500 characters."
     if not accepted and not note:
         return None, "Tell the customer why the return was rejected."
+    if accepted and no_fault and not note:
+        return None, "Tell the customer why you found nothing wrong with the item."
 
     ret = ReturnRequest.objects.select_for_update().select_related(
         "store", "customer", "order_item"
@@ -437,6 +467,8 @@ def finish_inspection(*, claim_id, user, accepted, note=""):
         return None, "This return is no longer waiting for inspection."
     if ret.customer_id == user.id:
         return None, OWN_RETURN_ERROR
+    if accepted and no_fault and not ret.claims_seller_fault:
+        return None, "This customer didn't say the item was at fault."
 
     now = timezone.now()
     claim.status = "finished"
@@ -451,29 +483,221 @@ def finish_inspection(*, claim_id, user, accepted, note=""):
     ret.decision_note = note
     if accepted:
         ret.decision = "accepted"
-        ret.status = "refunded"
-        ret.refund_amount = money(ret.amount)
-        ret.completed_at = now
-        ret.save()
-        payments_services.refund_return(ret)
-        _restock(ret.order_item, ret.quantity)
-        _notify(
-            ret.customer,
+        _refund(ret, seller_at_fault=ret.claims_seller_fault and not no_fault, now=now)
+        if not (ret.seller_at_fault and ret.reason_code == "damaged"):
+            _restock(ret.order_item, ret.quantity)
+        message = (
             f"Your return #{ret.pk} was accepted: ${ret.refund_amount} was added "
-            "to your wallet.",
-            sender=user,
+            "to your wallet."
         )
+        if ret.fee_deducted:
+            ret.appeal_deadline = now + APPEAL_WINDOW
+            ret.save(update_fields=["appeal_deadline"])
+            message += (
+                f" The store found nothing wrong ({note}), so the "
+                f"${ret.fee_deducted} return trip came out of your refund. You can "
+                f"appeal until {_when(ret.appeal_deadline)}."
+            )
+        _notify(ret.customer, message, sender=user)
     else:
         ret.decision = "rejected"
         ret.status = "rejected"
-        ret.redelivery_fee = RETURN_REDELIVERY_FEE
+        ret.seller_at_fault = False
+        # A fault claim was collected for free, so that trip is billed now too.
+        ret.redelivery_fee = RETURN_REDELIVERY_FEE + (
+            RETURN_PICKUP_CHARGE if ret.claims_seller_fault else 0
+        )
+        ret.appeal_deadline = now + APPEAL_WINDOW
         ret.save()
-        delivery_services.create_return_dropoff_mission(ret)
+        delivery_services.create_return_dropoff_mission(
+            ret, available_at=ret.appeal_deadline
+        )
         _notify(
             ret.customer,
-            f"Your return #{ret.pk} was rejected: {note} The item is being sent "
-            f"back to you; you'll pay a ${ret.redelivery_fee} re-delivery fee in "
-            "cash when the courier arrives.",
+            f"Your return #{ret.pk} was rejected: {note} You can appeal to "
+            f"StoreHub until {_when(ret.appeal_deadline)}. Otherwise the item is "
+            f"sent back and you pay ${ret.redelivery_fee} in cash when the "
+            "courier arrives.",
             sender=user,
         )
     return claim, None
+
+
+# ---------------------------------------------------------------------------
+# Appeals to the platform
+# ---------------------------------------------------------------------------
+
+
+def _when(moment):
+    return date_format(timezone.localtime(moment), "M j, H:i")
+
+
+def _refund(ret, *, seller_at_fault, now):
+    """Refund an accepted return and put the return trip's cost on whoever is
+    responsible. Changes and saves `ret`."""
+    ret.status = "refunded"
+    ret.seller_at_fault = seller_at_fault
+    ret.completed_at = now
+    ret.save()
+    payments_services.refund_return(ret)
+    # Only a fault claim leaves the trip unpaid; a change of mind paid cash.
+    if ret.claims_seller_fault:
+        if seller_at_fault:
+            payments_services.charge_store_return_trip(ret)
+        else:
+            ret.fee_deducted = payments_services.deduct_return_trip_fee(ret)
+    ret.refund_amount = money(ret.amount) - ret.fee_deducted
+    ret.save(update_fields=["fee_deducted", "refund_amount"])
+
+
+@transaction.atomic
+def file_appeal(*, return_id, user, note=""):
+    """The customer disputes a rejection, or a fee taken from their refund."""
+    ret = ReturnRequest.objects.select_for_update().filter(pk=return_id).first()
+    if ret is None or ret.customer_id != user.id:
+        return None, "Return not found."
+    if not ret.can_appeal:
+        return None, "This decision can't be appealed."
+    note = (note or "").strip()
+    if not note:
+        return None, "Tell us why you disagree."
+    if len(note) > MAX_REASON_LENGTH:
+        return None, f"Keep your appeal under {MAX_REASON_LENGTH} characters."
+
+    if ret.status == "rejected":
+        # The item stays at the store until the platform has decided.
+        mission = _live_return_mission(ret, "return_dropoff")
+        if mission is not None:
+            delivery_services.cancel_mission(mission, "the customer appealed.")
+        ret.status = "appealed"
+    ret.appeal_note = note
+    ret.appealed_at = timezone.now()
+    ret.save(update_fields=["status", "appeal_note", "appealed_at"])
+
+    for admin in get_user_model().objects.filter(is_superuser=True, is_active=True):
+        _notify(admin, f"Return #{ret.pk} was appealed and needs a decision.")
+    _notify_store(
+        ret.store,
+        f"The customer appealed your decision on return #{ret.pk}. Keep the item "
+        "until StoreHub decides.",
+        roles=("owner", "manager"),
+    )
+    return ret, None
+
+
+@transaction.atomic
+def waive_appeal(*, return_id, user):
+    """The customer accepts a rejection, so the item can come back right away."""
+    ret = ReturnRequest.objects.select_for_update().filter(pk=return_id).first()
+    if ret is None or ret.customer_id != user.id:
+        return None, "Return not found."
+    if ret.status != "rejected" or not ret.can_appeal:
+        return None, "There's no appeal to give up on this return."
+    ret.appeal_deadline = timezone.now()
+    ret.save(update_fields=["appeal_deadline"])
+    ret.delivery_missions.filter(kind="return_dropoff", status="open").update(
+        available_at=ret.appeal_deadline
+    )
+    return ret, None
+
+
+def appeal_options(ret):
+    """The rulings open to the platform on a pending appeal: (value, label)."""
+    if ret.status == "refunded":  # only the deducted trip fee is in dispute
+        return [
+            ("uphold", "Keep the store's decision"),
+            ("refund_store_fault", "Item was at fault: store pays the trip"),
+        ]
+    options = [("uphold", "Keep the rejection")]
+    if ret.claims_seller_fault:
+        options += [
+            ("refund_store_fault", "Refund, store at fault"),
+            ("refund", "Refund, customer pays the trip"),
+        ]
+    else:
+        options.append(("refund", "Refund the customer"))
+    return options
+
+
+def can_decide_appeal(user, ret):
+    """Platform staff who have no stake in the return."""
+    return (
+        user.is_superuser
+        and ret.customer_id != user.id
+        and not is_store_member(user, ret.store)
+    )
+
+
+@transaction.atomic
+def decide_appeal(*, return_id, user, ruling, response=""):
+    """The platform's final word on an appeal."""
+    ret = (
+        ReturnRequest.objects.select_for_update()
+        .select_related("store", "customer", "order_item")
+        .filter(pk=return_id)
+        .first()
+    )
+    if ret is None:
+        return None, "Return not found."
+    if not can_decide_appeal(user, ret):
+        return None, "You can't decide this appeal."
+    if not ret.appeal_pending:
+        return None, "There's no appeal waiting on this return."
+    if ruling not in dict(appeal_options(ret)):
+        return None, "Choose a ruling."
+    response = (response or "").strip()
+    if not response:
+        return None, "Explain the ruling to both sides."
+    if len(response) > 500:
+        return None, "Keep the explanation under 500 characters."
+
+    now = timezone.now()
+    ret.appeal_outcome = "upheld" if ruling == "uphold" else "overturned"
+    ret.appeal_response = response
+    ret.appeal_decided_by = user
+    ret.appeal_decided_at = now
+    ret.save(
+        update_fields=[
+            "appeal_outcome",
+            "appeal_response",
+            "appeal_decided_by",
+            "appeal_decided_at",
+        ]
+    )
+    store_news = f"StoreHub decided the appeal on return #{ret.pk}: {response}"
+
+    if ret.status == "appealed":
+        if ruling == "uphold":
+            ret.status = "rejected"
+            ret.save(update_fields=["status"])
+            delivery_services.create_return_dropoff_mission(ret)
+            store_news += " Your rejection stands; a courier will collect the item."
+        else:
+            _refund(ret, seller_at_fault=ruling == "refund_store_fault", now=now)
+            # Not restocked automatically: the store said it couldn't take it.
+            store_news += (
+                " The customer was refunded. The item is yours; add it back to "
+                "your stock if it can be sold."
+            )
+    elif ruling == "refund_store_fault":
+        payments_services.give_back_return_trip_fee(ret)
+        payments_services.charge_store_return_trip(ret)
+        ret.seller_at_fault = True
+        ret.fee_deducted = money(0)
+        ret.refund_amount = money(ret.amount)
+        ret.save(update_fields=["seller_at_fault", "fee_deducted", "refund_amount"])
+        store_news += " You were charged for the return trip."
+        if ret.reason_code == "damaged":
+            store_news += " Take the damaged item off your stock count."
+
+    verdict = (
+        "was turned down" if ruling == "uphold" else "was decided in your favour"
+    )
+    message = f"Your appeal on return #{ret.pk} {verdict}: {response}"
+    if ruling == "uphold" and ret.status == "rejected":
+        message += (
+            f" The item is coming back; have ${ret.redelivery_fee} in cash ready."
+        )
+    _notify(ret.customer, message)
+    _notify_store(ret.store, store_news, roles=("owner", "manager"))
+    return ret, None

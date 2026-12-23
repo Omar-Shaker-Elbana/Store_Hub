@@ -4,6 +4,7 @@ from decimal import Decimal
 
 from django.contrib.auth import get_user_model
 from django.db import IntegrityError, transaction
+from django.db.models import Q
 from django.utils import timezone
 
 from notifications.models import Notification
@@ -27,7 +28,6 @@ from .models import (
     RETURN_DROPOFF_FEE,
     RETURN_KINDS,
     RETURN_PICKUP_FEE,
-    RETURN_REDELIVERY_BILL,
     DeliveryClaim,
     DeliveryFailure,
     DeliveryMission,
@@ -96,8 +96,10 @@ def get_active_claim(mission):
 
 def open_missions(kind=None):
     """The work pool: open missions nobody currently holds."""
-    qs = DeliveryMission.objects.filter(status="open").exclude(
-        claims__status__in=ACTIVE
+    qs = (
+        DeliveryMission.objects.filter(status="open")
+        .filter(Q(available_at__isnull=True) | Q(available_at__lte=timezone.now()))
+        .exclude(claims__status__in=ACTIVE)
     )
     if kind == "returns":
         qs = qs.filter(kind__in=HELD_GOODS_KINDS)
@@ -396,9 +398,10 @@ def create_return_pickup_mission(return_request):
     return mission, None
 
 
-def create_return_dropoff_mission(return_request):
+def create_return_dropoff_mission(return_request, available_at=None):
     """Merchant -> customer, for a return the merchant rejected. The customer
-    is billed RETURN_REDELIVERY_BILL, which the courier collects in cash.
+    is billed return_request.redelivery_fee, which the courier collects in
+    cash. Couriers can't take it before `available_at`.
     Idempotent. Returns (mission, error)."""
     live = (
         DeliveryMission.objects.filter(return_request=return_request, kind="return_dropoff")
@@ -422,7 +425,8 @@ def create_return_dropoff_mission(return_request):
                 dropoff_contact=_customer_contact(order),
                 items_snapshot=_return_items_snapshot(return_request),
                 fee=RETURN_DROPOFF_FEE,
-                cod_amount=RETURN_REDELIVERY_BILL,
+                cod_amount=return_request.redelivery_fee,
+                available_at=available_at,
             )
     except IntegrityError:
         return (
@@ -588,7 +592,9 @@ def claim_mission(*, mission_id, user):
     )
     if not mission:
         return None, "Mission not found."
-    if mission.status != "open":
+    if mission.status != "open" or (
+        mission.available_at and mission.available_at > timezone.now()
+    ):
         return None, "This mission is no longer available."
     if mission.order.user_id == user.id:
         return None, "You can't take a delivery mission for your own order."

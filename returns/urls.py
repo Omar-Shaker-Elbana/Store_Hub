@@ -10,6 +10,11 @@ urlpatterns = [
     path("file/<int:order_item_id>/", views.file_return, name="file_return"),
     path("<int:return_id>/", views.return_detail, name="return_detail"),
     path("<int:return_id>/cancel/", views.cancel_return, name="cancel_return"),
+    path("<int:return_id>/appeal/", views.file_appeal, name="file_appeal"),
+    path("<int:return_id>/waive/", views.waive_appeal, name="waive_appeal"),
+    # platform staff
+    path("appeals/", views.appeals, name="appeals"),
+    path("appeals/<int:return_id>/decide/", views.decide_appeal, name="decide_appeal"),
     # store staff
     path("store/<int:store_id>/pool/", views.inspection_pool, name="inspection_pool"),
     path(

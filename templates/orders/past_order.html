@@ -20,11 +20,19 @@
           {% if item.returnable %}
             <details style="margin-top:8px">
               <summary style="cursor:pointer;color:var(--accent);font-weight:600">Return item</summary>
-              <p class="muted">A courier will collect it. You pay <strong>${{ pickup_charge|floatformat:2 }}</strong> in cash at pickup, and the refund goes to your wallet once the store accepts. If the store rejects it, you also pay to have it brought back.</p>
+              <p class="muted">A courier will collect it, and your refund goes to your wallet once the store accepts.</p>
+              <p class="muted"><strong>Damaged, wrong or not as described:</strong> you pay nothing at pickup. If the store finds nothing wrong, ${{ pickup_charge|floatformat:2 }} comes out of your refund, or if it rejects the return you pay ${{ both_trips|floatformat:2 }} to get the item back. You can appeal either within {{ appeal_days }} days.</p>
+              <p class="muted"><strong>Changed your mind:</strong> you pay ${{ pickup_charge|floatformat:2 }} in cash at pickup, and ${{ redelivery_fee|floatformat:2 }} more if the store rejects the return.</p>
               <form method="post" action="{% url 'returns:file_return' item.id %}" class="withdraw-row">
                 {% csrf_token %}
+                <select name="reason_code" class="control reason-code" required aria-label="Why are you returning it?">
+                  <option value="">Why are you returning it?</option>
+                  {% for value, label in return_reasons %}
+                    <option value="{{ value }}"{% if value in fault_reasons %} data-fault="1"{% endif %}>{{ label }}</option>
+                  {% endfor %}
+                </select>
                 <label>Quantity <input type="number" name="quantity" value="1" min="1" max="{{ item.returnable }}" style="min-width:80px;max-width:90px"></label>
-                <input name="reason" maxlength="500" placeholder="Reason (optional)" style="flex:1;min-width:200px;padding:11px;border:1px solid var(--border);border-radius:10px">
+                <input name="reason" maxlength="500" class="control grow reason-text" placeholder="Details (optional)" aria-label="Details">
                 <button class="btn">File return</button>
               </form>
             </details>
@@ -33,4 +41,14 @@
       {% endfor %}
     </div>
   {% endfor %}
+  <script>
+    document.querySelectorAll('.reason-code').forEach(function (select) {
+      select.addEventListener('change', function () {
+        var text = select.form.querySelector('.reason-text');
+        var fault = select.options[select.selectedIndex].dataset.fault === '1';
+        text.required = fault;
+        text.placeholder = fault ? "Describe what's wrong" : 'Details (optional)';
+      });
+    });
+  </script>
 {% endblock %}

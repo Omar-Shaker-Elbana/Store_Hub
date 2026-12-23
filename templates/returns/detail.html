@@ -8,16 +8,43 @@
   <div class="card">
     <h3><span class="pill">{{ ret.get_status_display }}</span></h3>
     {% if is_customer and ret.status == "requested" %}
-      <p>A courier will collect the item. {% if ret.pickup_fee %}Have <strong>${{ ret.pickup_fee|floatformat:2 }}</strong> in cash ready for pickup.{% endif %}</p>
+      <p>A courier will collect the item. {% if ret.pickup_fee %}Have <strong>${{ ret.pickup_fee|floatformat:2 }}</strong> in cash ready for pickup.{% else %}You pay nothing at pickup.{% endif %}</p>
     {% endif %}
     {% if code %}<p>Give the courier this confirmation code: <strong>{{ code }}</strong>. Re-delivery fee in cash: <strong>${{ ret.redelivery_fee|floatformat:2 }}</strong>.</p>{% endif %}
     <p>Item value: ${{ ret.amount|floatformat:2 }}</p>
-    {% if ret.refund_amount %}<p>Refunded to wallet: <strong>${{ ret.refund_amount|floatformat:2 }}</strong></p>{% endif %}
-    {% if ret.reason %}<p class="muted">Reason: {{ ret.reason }}</p>{% endif %}
+    {% if ret.refund_amount is not None %}<p>Refunded to wallet: <strong>${{ ret.refund_amount|floatformat:2 }}</strong></p>{% endif %}
+    {% if ret.fee_deducted %}<p class="muted">${{ ret.fee_deducted|floatformat:2 }} was taken off for the return trip.</p>{% endif %}
+    <p class="muted">Reason: {{ ret.get_reason_code_display }}{% if ret.reason %}. {{ ret.reason }}{% endif %}</p>
     {% if ret.decision_note %}<p>Note from the store: {{ ret.decision_note }}</p>{% endif %}
+    {% if ret.appeal_note %}<p>{% if is_customer %}Your appeal{% else %}Customer's appeal{% endif %}: {{ ret.appeal_note }}</p>{% endif %}
+    {% if ret.appeal_pending %}<p><strong>StoreHub is reviewing the appeal.</strong></p>{% endif %}
+    {% if ret.appeal_outcome %}<p><strong>StoreHub's ruling: {{ ret.get_appeal_outcome_display }}.</strong> {{ ret.appeal_response }}</p>{% endif %}
+    {% if ret.status == "rejected" %}
+      {% if ret.can_appeal %}
+        <p>{% if is_customer %}The store is holding the item. Appeal by <strong>{{ ret.appeal_deadline|date:"M j, H:i" }}</strong>, or it is sent back and you pay <strong>${{ ret.redelivery_fee|floatformat:2 }}</strong> in cash.{% else %}Keep the item aside. The customer can appeal until {{ ret.appeal_deadline|date:"M j, H:i" }}.{% endif %}</p>
+      {% elif is_customer and not code %}
+        <p>The item will be sent back to you. Have <strong>${{ ret.redelivery_fee|floatformat:2 }}</strong> in cash ready.</p>
+      {% endif %}
+    {% endif %}
     <p class="muted">Filed {{ ret.created_at|date:"M j, Y H:i" }}{% if ret.received_at %}. Received {{ ret.received_at|date:"M j, H:i" }}{% endif %}{% if ret.decided_at %}. Decided {{ ret.decided_at|date:"M j, H:i" }}{% endif %}</p>
     {% if is_customer and ret.status == "requested" %}
       <form method="post" action="{% url 'returns:cancel_return' ret.id %}">{% csrf_token %}<button class="btn btn-ghost">Cancel return</button></form>
     {% endif %}
+    {% if request.user.is_superuser and ret.appeal_pending %}<p><a class="btn" href="{% url 'returns:appeals' %}">Decide this appeal</a></p>{% endif %}
   </div>
+
+  {% if is_customer and ret.can_appeal %}
+    <div class="card">
+      <h3>Appeal to StoreHub</h3>
+      <p class="sub">{% if ret.status == "rejected" %}StoreHub decides instead of the store. The store keeps the item until then.{% else %}If the item really was at fault, the store pays the trip and you get the fee back.{% endif %} Open until {{ ret.appeal_deadline|date:"M j, H:i" }}.</p>
+      <form method="post" action="{% url 'returns:file_appeal' ret.id %}" class="withdraw-row">
+        {% csrf_token %}
+        <textarea name="note" maxlength="500" rows="3" required class="control grow" placeholder="Why do you disagree?" aria-label="Why do you disagree?"></textarea>
+        <button class="btn">Send appeal</button>
+      </form>
+      {% if ret.status == "rejected" %}
+        <form method="post" action="{% url 'returns:waive_appeal' ret.id %}" style="margin-top:10px">{% csrf_token %}<button class="btn btn-ghost">Don't appeal, send the item back</button></form>
+      {% endif %}
+    </div>
+  {% endif %}
 {% endblock %}

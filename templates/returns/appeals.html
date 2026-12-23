@@ -1,0 +1,52 @@
+{% extends "payments/_base.html" %}
+{% block title %}Return appeals{% endblock %}
+{% block nav %}
+  <a href="{% url 'payments:wallet' %}">My Wallet</a>
+  <a href="{% url 'payments:platform' %}">Platform</a>
+  <a href="{% url 'returns:appeals' %}" class="active">Appeals</a>
+{% endblock %}
+{% block content %}
+  <div class="page-head">
+    <h1>Return appeals</h1>
+    <p class="head-sub">Your ruling is final. The store holds any rejected item until you decide.</p>
+  </div>
+
+  {% for r in pending %}
+    <div class="card">
+      <h3><a href="{% url 'returns:return_detail' r.id %}">Return #{{ r.id }}</a>: {{ r.quantity }} &times; {{ r.product_name }}</h3>
+      <p class="sub">{{ r.store.name }}. Customer: {{ r.customer }}. Item value ${{ r.amount|floatformat:2 }}. Appealed {{ r.appealed_at|date:"M j, H:i" }}.</p>
+      <p><strong>Return reason:</strong> {{ r.get_reason_code_display }}{% if r.reason %}. {{ r.reason }}{% endif %}</p>
+      <p><strong>Store ({{ r.inspected_by|default:"inspector" }}):</strong> {% if r.status == "appealed" %}Rejected.{% else %}Accepted, found no fault, and ${{ r.fee_deducted|floatformat:2 }} was taken from the refund.{% endif %} {{ r.decision_note }}</p>
+      <p><strong>Appeal:</strong> {{ r.appeal_note }}</p>
+      {% if r.options %}
+        <form method="post" action="{% url 'returns:decide_appeal' r.id %}" class="withdraw-row">
+          {% csrf_token %}
+          <select name="ruling" class="control" required aria-label="Ruling">
+            <option value="">Choose a ruling</option>
+            {% for value, label in r.options %}<option value="{{ value }}">{{ label }}</option>{% endfor %}
+          </select>
+          <input name="response" maxlength="500" required class="control grow" placeholder="Explain it to both sides" aria-label="Explanation">
+          <button class="btn">Record ruling</button>
+        </form>
+      {% else %}
+        <p class="muted">You're involved in this return, so another superuser has to decide it.</p>
+      {% endif %}
+    </div>
+  {% empty %}
+    <div class="card"><p class="empty-row">No appeals are waiting.</p></div>
+  {% endfor %}
+
+  {% if decided %}
+    <div class="card table-scroll">
+      <h3>Recent rulings</h3>
+      <table>
+        <thead><tr><th>Return</th><th>Store</th><th>Ruling</th><th>Explanation</th></tr></thead>
+        <tbody>
+          {% for r in decided %}
+            <tr><td><a href="{% url 'returns:return_detail' r.id %}">#{{ r.id }}</a></td><td>{{ r.store.name }}</td><td>{{ r.get_appeal_outcome_display }}</td><td>{{ r.appeal_response }}</td></tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+  {% endif %}
+{% endblock %}
