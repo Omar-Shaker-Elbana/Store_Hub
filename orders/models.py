@@ -24,6 +24,9 @@ class Order(models.Model):
         ("Out for Delivery", "Out for Delivery"),
         ("Delivered", "Delivered"),
         ("Cancelled", "Cancelled"),
+        # The courier couldn't hand the parcel over and is taking it back.
+        ("Delivery Failed", "Delivery Failed"),
+        ("Returned to Store", "Returned to Store"),
     )
 
     user = models.ForeignKey(User, on_delete=models.CASCADE, null=True, blank=True)
@@ -64,6 +67,9 @@ class StoreOrder(models.Model):
         ("Out for Delivery", "Out for Delivery"),
         ("Delivered", "Delivered"),
         ("Cancelled", "Cancelled"),
+        # The courier couldn't hand the parcel over and is taking it back.
+        ("Delivery Failed", "Delivery Failed"),
+        ("Returned to Store", "Returned to Store"),
     )
 
     order = models.ForeignKey(

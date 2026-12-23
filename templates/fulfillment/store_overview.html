@@ -276,6 +276,8 @@
     <p>Live view of who's working what for <span class="store-name">{{ store.name|default:"your store" }}</span>, plus recent activity, what your staff have earned and the store's treasury.</p>
   </div>
 
+  {% include "fulfillment/_incoming_parcels.html" %}
+
   <div class="stats-row">
     <div class="stat-card">
       <div class="stat-icon blue">
@@ -393,8 +395,13 @@
     <div class="sidebar">
       <div class="card">
         <h3>Store treasury</h3>
-        <p class="subtext">Sales after the 1% platform fee and staff commissions. Paid out monthly: salaries first, then owner profit shares.</p>
+        <p class="subtext">Sales after the 1% platform fee and staff commissions. Money is held while it can still be refunded, then paid out monthly: salaries first, then owner profit shares.</p>
         <div class="wallet-amount" style="font-size:28px;font-weight:800;font-family:'Poppins',sans-serif;margin-bottom:10px">${{ treasury_balance|floatformat:2 }}</div>
+        <div style="margin-bottom:10px;font-size:13.5px">
+          <div>Held for returns: <strong>${{ funds.held|floatformat:2 }}</strong></div>
+          <div>Cleared for payout: <strong>${{ funds.available|floatformat:2 }}</strong></div>
+          {% if funds.debt > 0 %}<div style="color:var(--danger)">Owed for past refunds: <strong>${{ funds.debt|floatformat:2 }}</strong> (taken from your next sales)</div>{% endif %}
+        </div>
         {% for run in payroll_runs %}
           <div class="rank-sub" style="margin-top:6px">
             {{ run.period|date:"F Y" }}: salaries ${{ run.salaries_paid|floatformat:2 }}{% if run.salary_shortfall > 0 %} (of ${{ run.salaries_due|floatformat:2 }} due){% endif %}, profit shared ${{ run.profit_distributed|floatformat:2 }}
@@ -451,7 +458,7 @@
           </li>
           <li>
             <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><path d="M20 6 9 17l-5-5"/></svg>
-            Commissions are paid when an order is delivered. Salaries and owner profit shares are paid from the store treasury at the end of each month.
+            Commissions are paid when an order is delivered. Salaries and owner profit shares are paid from cleared earnings at the end of each month. Salaries wait if the money they need can still be refunded.
           </li>
         </ul>
       </div>

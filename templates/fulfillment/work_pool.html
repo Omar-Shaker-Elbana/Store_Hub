@@ -330,6 +330,7 @@
     </div>
   </div>
 
+  {% include "fulfillment/_incoming_parcels.html" %}
   <div class="pool-grid">
 
     <div class="card">
@@ -434,7 +435,7 @@
 
       <div class="card wallet-card">
         <h3>Your wallet</h3>
-        <p class="subtext">{% if membership.wage_type == "percentage" %}{{ membership.wage|default:"0"|floatformat:0 }}% commission on every order you finish, paid once it is delivered.{% else %}Your salary is paid into your wallet at the end of each month.{% endif %}</p>
+        <p class="subtext">{% if membership.wage_type == "percentage" %}{{ membership.wage|default:"0"|floatformat:0 }}% commission on every order you finish, paid once it is delivered.{% else %}Your salary is paid into your wallet at the end of each month, or up to a few weeks later if the store's sales can still be returned.{% endif %}</p>
         <div class="wallet-amount">${{ wallet_balance|floatformat:2 }}</div>
         <a href="{% url 'payments:wallet' %}" class="btn-ghost">View wallet &amp; history</a>
       </div>

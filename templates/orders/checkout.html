@@ -170,6 +170,10 @@
     </div>
   {% endif %}
 
+  {% if cod_blocked %}
+    <div class="messages"><div class="message error">{{ cod_blocked }}</div></div>
+  {% endif %}
+
   <div class="checkout-grid">
 
     <form method="POST" action="{% url 'place_order' %}" id="checkout-form">
@@ -225,7 +229,7 @@
       <div class="summary-divider"></div>
       <div class="summary-total"><span>Total</span><span>${{ total|floatformat:2 }}</span></div>
 
-      <button type="submit" form="checkout-form" class="btn-primary" id="place-order-btn">
+      <button type="submit" form="checkout-form" class="btn-primary" id="place-order-btn"{% if cod_blocked %} disabled style="opacity:.5;cursor:not-allowed"{% endif %}>
         Place Order
         <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><path d="M5 12h14M13 5l7 7-7 7"/></svg>
       </button>

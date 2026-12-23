@@ -20,6 +20,10 @@ MAX_CODE_ATTEMPTS = 5  # wrong confirmation codes before a claim locks
 # is one trip, warehouse -> shopper is another.
 PICKUP_FEE = COURIER_TRIP_FEE
 DROPOFF_FEE = COURIER_TRIP_FEE
+# A customer who refuses this many cash-on-delivery parcels within the window
+# can't order with cash on delivery until the older refusals age out.
+COD_REFUSAL_LIMIT = 2
+COD_REFUSAL_WINDOW = timedelta(days=90)
 # Returns: customer -> merchant, and (rejected returns) merchant -> customer.
 RETURN_PICKUP_FEE = COURIER_TRIP_FEE
 RETURN_DROPOFF_FEE = COURIER_TRIP_FEE
@@ -28,6 +32,11 @@ RETURN_REDELIVERY_BILL = RETURN_REDELIVERY_FEE
 
 # Mission kinds that are part of a return, not of an outgoing order.
 RETURN_KINDS = ("return_pickup", "return_dropoff")
+# An undelivered parcel going back to the merchant.
+FAILED_RETURN_KIND = "failed_return"
+# Kinds where a courier holding the goods keeps the mission past its deadline,
+# and which leave the order's assigned delivery person alone on returns.
+HELD_GOODS_KINDS = RETURN_KINDS + (FAILED_RETURN_KIND,)
 # Mission kinds on which the courier may have cash to collect.
 CASH_KINDS = ("dropoff", "return_pickup", "return_dropoff")
 
@@ -77,6 +86,8 @@ class DeliveryMission(models.Model):
                      the returned units for inspection.
     RETURN_DROPOFF = merchant -> customer, for a return the merchant
                      rejected. The customer pays the re-delivery fee in cash.
+    FAILED_RETURN  = courier -> merchant, one per store, when a dropoff was
+                     refused or the shopper couldn't be reached.
 
     Who holds a mission is tracked by DeliveryClaim rows (same pattern as
     fulfillment.OrderClaim), so every attempt stays in history.
@@ -87,11 +98,13 @@ class DeliveryMission(models.Model):
         ("dropoff", "Warehouse → Shopper"),
         ("return_pickup", "Return: Customer → Merchant"),
         ("return_dropoff", "Return: Merchant → Customer"),
+        ("failed_return", "Undelivered: Back to Merchant"),
     )
     STATUS_CHOICES = (
         ("open", "Open"),
         ("completed", "Completed"),
         ("cancelled", "Cancelled"),
+        ("failed", "Failed"),
     )
 
     kind = models.CharField(max_length=14, choices=KIND_CHOICES)
@@ -151,6 +164,12 @@ class DeliveryMission(models.Model):
                 name="one_live_pickup_per_store_order",
             ),
             models.UniqueConstraint(
+                fields=["store_order"],
+                condition=models.Q(kind="failed_return")
+                & ~models.Q(status="cancelled"),
+                name="one_live_failed_return_per_store_order",
+            ),
+            models.UniqueConstraint(
                 fields=["order"],
                 condition=models.Q(kind="dropoff") & ~models.Q(status="cancelled"),
                 name="one_live_dropoff_per_order",
@@ -198,6 +217,7 @@ class DeliveryClaim(models.Model):
         ("expired", "Expired"),
         ("released", "Released"),
         ("cancelled", "Cancelled"),
+        ("failed", "Delivery failed"),
     )
 
     mission = models.ForeignKey(
@@ -243,3 +263,34 @@ class DeliveryClaim(models.Model):
         if not self.is_active:
             return timedelta(0)
         return max(self.deadline - timezone.now(), timedelta(0))
+
+
+class DeliveryFailure(models.Model):
+    """One cash-on-delivery parcel the courier couldn't hand over."""
+
+    REFUSED = "refused"
+    REASON_CHOICES = (
+        (REFUSED, "Customer refused the parcel"),
+        ("unreachable", "Couldn't reach the customer"),
+    )
+
+    order = models.OneToOneField(
+        Order, on_delete=models.CASCADE, related_name="delivery_failure"
+    )
+    customer = models.ForeignKey(
+        User, on_delete=models.CASCADE, related_name="delivery_failures"
+    )
+    courier = models.ForeignKey(
+        User, on_delete=models.SET_NULL, null=True, related_name="+"
+    )
+    reason = models.CharField(max_length=12, choices=REASON_CHOICES)
+    note = models.CharField(max_length=255, blank=True)
+    # Set by staff when a refusal shouldn't count against the customer.
+    forgiven = models.BooleanField(default=False)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ["-created_at"]
+
+    def __str__(self):
+        return f"Order #{self.order_id}: {self.get_reason_display()}"

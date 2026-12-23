@@ -6,6 +6,7 @@ from django.db.models import Sum
 from django.shortcuts import get_object_or_404, redirect, render
 from django.utils import timezone
 
+from delivery.services import incoming_failed_returns
 from merchant_interface.models import Membership, Store
 from orders.models import StoreOrder
 from payments import services as payments_services
@@ -53,6 +54,7 @@ def work_pool(request, store_id):
         "available_orders": available_orders,
         "my_active_claims": my_active_claims,
         "wallet_balance": payments_services.wallet_balance(request.user),
+        "incoming_parcels": incoming_failed_returns(store),
         "now": timezone.now(),
     }
     return render(request, "fulfillment/work_pool.html", context)
@@ -178,14 +180,16 @@ def store_overview(request, store_id):
         member.earned_here = earned_by_user.get(member.user_id, Decimal("0.00"))
     staff_wallets.sort(key=lambda member: member.earned_here, reverse=True)
 
-    treasury = Account.objects.filter(kind=Account.STORE, store=store).first()
+    funds = payments_services.store_funds(store)
 
     context = {
         "store": store,
         "active_claims": active_claims,
         "recent_claims": recent_claims,
         "staff_wallets": staff_wallets,
-        "treasury_balance": treasury.balance if treasury else Decimal("0.00"),
+        "treasury_balance": funds["balance"],
+        "funds": funds,
+        "incoming_parcels": incoming_failed_returns(store),
         "payroll_runs": PayrollRun.objects.filter(store=store)[:6],
         "now": timezone.now(),
     }

@@ -10,6 +10,7 @@ urlpatterns = [
     path("claims/<int:claim_id>/", views.claim_detail, name="claim_detail"),
     path("claims/<int:claim_id>/pickup/", views.pick_up_claim, name="pick_up_claim"),
     path("claims/<int:claim_id>/complete/", views.complete_claim, name="complete_claim"),
+    path("claims/<int:claim_id>/fail/", views.fail_claim, name="fail_claim"),
     path("claims/<int:claim_id>/release/", views.release_claim, name="release_claim"),
     path("orders/<int:order_id>/tracking/", views.order_tracking, name="order_tracking"),
 ]

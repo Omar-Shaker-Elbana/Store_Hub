@@ -3,6 +3,7 @@ from django.contrib import admin, messages
 from . import services
 from .models import (
     DeliveryClaim,
+    DeliveryFailure,
     DeliveryMission,
     StorePickupLocation,
 )
@@ -48,3 +49,21 @@ class DeliveryClaimAdmin(admin.ModelAdmin):
     list_filter = ("status", "mission__kind")
     search_fields = ("courier__email", "courier__username", "mission__order__id")
     actions = [return_to_pool]
+
+
+@admin.action(description="Don't count these refusals against the customer")
+def forgive(modeladmin, request, queryset):
+    count = queryset.update(forgiven=True)
+    modeladmin.message_user(request, f"{count} failure(s) forgiven.", messages.SUCCESS)
+
+
+@admin.register(DeliveryFailure)
+class DeliveryFailureAdmin(admin.ModelAdmin):
+    list_display = ("order", "customer", "courier", "reason", "forgiven", "created_at")
+    list_filter = ("reason", "forgiven")
+    search_fields = ("order__id", "customer__email", "customer__username")
+    readonly_fields = ("order", "customer", "courier", "reason", "note", "created_at")
+    actions = [forgive]
+
+    def has_add_permission(self, request):
+        return False

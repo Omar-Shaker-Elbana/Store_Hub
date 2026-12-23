@@ -93,7 +93,7 @@
   .status-ribbon.claimed{background:var(--accent-light);color:var(--accent)}
   .status-ribbon.picked_up{background:#fff4e0;color:#b45309}
   .status-ribbon.delivered{background:var(--success-light);color:var(--success)}
-  .status-ribbon.expired,.status-ribbon.released,.status-ribbon.cancelled{background:var(--danger-light);color:var(--danger)}
+  .status-ribbon.expired,.status-ribbon.released,.status-ribbon.cancelled,.status-ribbon.failed{background:var(--danger-light);color:var(--danger)}
 
   .detail-grid{display:grid;grid-template-columns:1fr 380px;gap:30px;align-items:flex-start}
   @media(max-width:900px){.detail-grid{grid-template-columns:1fr}}
@@ -314,6 +314,8 @@
           </div>
           {% if mission.is_return and claim.status == "picked_up" %}
             <p class="cod-hint">You're holding a return, so this mission stays yours until you hand it over.</p>
+          {% elif mission.kind == "failed_return" and claim.status == "picked_up" %}
+            <p class="cod-hint">Take this parcel back to the store and ask them for the handover code. The mission stays yours until then.</p>
           {% endif %}
         {% endif %}
 
@@ -341,12 +343,36 @@
             {% endif %}
             <button type="submit" class="btn-primary">Confirm Handover</button>
           </form>
+          {% if mission.kind == "dropoff" %}
+            <form method="POST" action="{% url 'delivery:fail_claim' claim.id %}" onsubmit="return confirm('Report this delivery as failed? You will have to take the items back to the store.');">
+              {% csrf_token %}
+              <div class="field">
+                <label for="reason">Couldn't hand it over?</label>
+                <select id="reason" name="reason" required style="width:100%;padding:10px">
+                  <option value="">Choose a reason</option>
+                  <option value="refused">Customer refused the parcel</option>
+                  <option value="unreachable">Couldn't reach the customer</option>
+                </select>
+              </div>
+              <div class="field">
+                <label for="note">Note (optional)</label>
+                <input type="text" id="note" name="note" maxlength="255">
+              </div>
+              <button type="submit" class="btn-danger">Report Failed Delivery</button>
+            </form>
+          {% endif %}
 
         {% elif claim.status == "delivered" %}
           <div class="outcome-figures">
             <div class="outcome-figure"><span>Fee earned</span><span class="value">${{ claim.fee_earned|floatformat:2 }}</span></div>
           </div>
           <div class="outcome-note">Completed {{ claim.finished_at|date:"M j, Y, g:i A" }}.</div>
+
+        {% elif claim.status == "failed" %}
+          <div class="outcome-figures">
+            <div class="outcome-figure"><span>Fee earned</span><span class="value">${{ claim.fee_earned|floatformat:2 }}</span></div>
+          </div>
+          <div class="outcome-note plain">Delivery failed. The trip back to the store is in your active claims.</div>
 
         {% elif claim.status == "expired" %}
           <div class="outcome-note plain">This claim's 24-hour window ran out and it returned to the pool.</div>

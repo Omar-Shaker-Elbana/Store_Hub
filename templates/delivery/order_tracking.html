@@ -73,6 +73,7 @@
 
   .status-ribbon{display:inline-flex;font-size:11.5px;font-weight:700;padding:6px 16px;border-radius:999px;text-transform:uppercase;letter-spacing:.03em;background:var(--accent-light);color:var(--accent)}
   .status-ribbon.delivered{background:var(--success-light);color:var(--success)}
+  .status-ribbon.failed{background:#fef2f2;color:#b91c1c}
 
   /* ---------- confirmation code ---------- */
   .code-card{
@@ -178,7 +179,7 @@
       <h1>Order #{{ order.id }}</h1>
       <p class="head-sub">Track your delivery</p>
     </div>
-    <span class="status-ribbon {% if order.status == 'Delivered' %}delivered{% endif %}">{{ order.get_status_display|default:order.status }}</span>
+    <span class="status-ribbon {% if order.status == 'Delivered' %}delivered{% elif order.delivery_failure %}failed{% endif %}">{{ order.get_status_display|default:order.status }}</span>
   </div>
 
   {% if confirmation_code %}
@@ -188,6 +189,14 @@
         Give this code to your courier when they arrive
       </div>
       <div class="code">{{ confirmation_code }}</div>
+    </div>
+  {% endif %}
+
+  {% if order.delivery_failure %}
+    <div class="card">
+      <h3>Delivery failed</h3>
+      <p>{{ order.delivery_failure.get_reason_display }}. You have not been charged.
+      {% if order.status == 'Returned to Store' %}The items are back at the store.{% else %}The items are on their way back to the store.{% endif %}</p>
     </div>
   {% endif %}
 
@@ -202,9 +211,9 @@
         <div class="step-dot"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3.2"><path d="M20 6 9 17l-5-5"/></svg></div>
         <div><div class="step-title">Shipped by merchant(s)</div><div class="step-sub">{% if order.shipped_at %}{{ order.shipped_at|date:"M j, Y, g:i A" }}{% else %}Waiting on store(s) to ship{% endif %}</div></div>
       </div>
-      <div class="step {% if order.status == 'Out for Delivery' or order.status == 'Delivered' %}done{% endif %}">
+      <div class="step {% if order.status == 'Out for Delivery' or order.status == 'Delivered' or order.delivery_failure %}done{% endif %}">
         <div class="step-dot"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3.2"><path d="M20 6 9 17l-5-5"/></svg></div>
-        <div><div class="step-title">Out for delivery</div><div class="step-sub">{% if dropoff_claim %}Courier: {{ dropoff_claim.courier }}{% else %}Not dispatched yet{% endif %}</div></div>
+        <div><div class="step-title">Out for delivery</div><div class="step-sub">{% if dropoff_claim %}Courier: {{ dropoff_claim.courier }}{% elif order.delivery_failure %}Delivery attempted{% else %}Not dispatched yet{% endif %}</div></div>
       </div>
       <div class="step {% if order.delivered_at %}done{% endif %}">
         <div class="step-dot"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3.2"><path d="M20 6 9 17l-5-5"/></svg></div>

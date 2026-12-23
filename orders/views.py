@@ -4,6 +4,7 @@ from django.core.paginator import Paginator
 from django.db import transaction
 from django.shortcuts import get_object_or_404, redirect, render
 
+from delivery.services import cod_block_message
 from merchant_interface.models import Membership, Store
 from notifications.models import Notification
 from payments.rates import shipping_fee
@@ -138,6 +139,7 @@ def checkout_view(request):
             "shipping_fee": delivery_fee,
             "total": subtotal + delivery_fee,
             "order_form": order_form,
+            "cod_blocked": cod_block_message(request.user),
         },
     )
 
@@ -163,6 +165,12 @@ def Place_Order_View(request):
         for error in order_form.errors.values():
             messages.error(request, error.as_text())
         return redirect("shopper_interface:cart")
+
+    if order_form.cleaned_data["payment_type"] == "cash":
+        blocked = cod_block_message(request.user)
+        if blocked:
+            messages.error(request, blocked)
+            return redirect("checkout")
 
     # Lock every involved product row up front. Two concurrent checkouts on
     # the last unit will now serialize here instead of both passing the

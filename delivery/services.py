@@ -7,13 +7,19 @@ from django.db import IntegrityError, transaction
 from django.utils import timezone
 
 from notifications.models import Notification
+from merchant_interface.models import Membership
 from orders.models import Order, StoreOrder
 from payments import services as payments_services
 from payments.rates import shipping_fee
+from products.models import Product
 
 from .models import (
     CLAIM_DURATION,
+    COD_REFUSAL_LIMIT,
+    COD_REFUSAL_WINDOW,
     DROPOFF_FEE,
+    FAILED_RETURN_KIND,
+    HELD_GOODS_KINDS,
     MAX_ACTIVE_CLAIMS,
     MAX_CODE_ATTEMPTS,
     PICKUP_FEE,
@@ -23,6 +29,7 @@ from .models import (
     RETURN_PICKUP_FEE,
     RETURN_REDELIVERY_BILL,
     DeliveryClaim,
+    DeliveryFailure,
     DeliveryMission,
     Warehouse,
 )
@@ -41,7 +48,9 @@ STATUS_RANK = {
     "Shipped": 2,
     "At Warehouse": 3,
     "Out for Delivery": 4,
-    "Delivered": 5,
+    "Delivery Failed": 5,
+    "Delivered": 6,
+    "Returned to Store": 7,
 }
 ORDER_TIMESTAMP_FIELD = {
     "Processing": "processed_at",
@@ -91,7 +100,7 @@ def open_missions(kind=None):
         claims__status__in=ACTIVE
     )
     if kind == "returns":
-        qs = qs.filter(kind__in=RETURN_KINDS)
+        qs = qs.filter(kind__in=HELD_GOODS_KINDS)
     elif kind in dict(DeliveryMission.KIND_CHOICES):
         qs = qs.filter(kind=kind)
     return qs
@@ -124,7 +133,7 @@ def _assign_delivery_person(mission, user):
     order itself was already delivered."""
     if mission.kind in RETURN_KINDS:
         return
-    if mission.kind == "pickup":
+    if mission.kind in ("pickup", FAILED_RETURN_KIND):
         qs = StoreOrder.objects.filter(pk=mission.store_order_id)
     else:
         qs = _live_store_orders(mission.order_id)
@@ -134,7 +143,7 @@ def _assign_delivery_person(mission, user):
 def _unassign_delivery_person(mission, courier_id):
     if mission.kind in RETURN_KINDS:
         return
-    if mission.kind == "pickup":
+    if mission.kind in ("pickup", FAILED_RETURN_KIND):
         qs = StoreOrder.objects.filter(pk=mission.store_order_id)
     else:
         qs = StoreOrder.objects.filter(order_id=mission.order_id)
@@ -538,7 +547,7 @@ def release_expired_claims():
         # A courier who already holds a customer's return keeps the mission:
         # reopening it would send the next courier to collect an item that is
         # no longer there. Staff can still force-release it.
-        .exclude(status="picked_up", mission__kind__in=RETURN_KINDS)
+        .exclude(status="picked_up", mission__kind__in=HELD_GOODS_KINDS)
         .values_list("id", flat=True)
     )
     released = 0
@@ -657,6 +666,8 @@ def mark_picked_up(*, claim_id, user):
                 f"arrives, give them this confirmation code: {mission.confirmation_code}",
                 sender=user,
             )
+    elif mission.kind == FAILED_RETURN_KIND:
+        _notify_failed_return(mission)
     elif mission.kind in RETURN_KINDS:
         from returns import services as returns_services  # lazy: import cycle
 
@@ -707,6 +718,8 @@ def complete_claim(*, claim_id, user, code="", cash_collected=False):
         _finish_pickup(mission, user)
     elif mission.kind == "dropoff":
         _finish_dropoff(mission, user)
+    elif mission.kind == FAILED_RETURN_KIND:
+        _finish_failed_return(mission, user)
     else:
         from returns import services as returns_services  # lazy: import cycle
 
@@ -747,3 +760,160 @@ def _finish_dropoff(mission, user):
             f"Order #{mission.order_id} was delivered. Enjoy!",
             sender=user,
         )
+
+# ---------------------------------------------------------------------------
+# Refused / failed cash-on-delivery
+# ---------------------------------------------------------------------------
+
+
+def recent_refusals(user):
+    return DeliveryFailure.objects.filter(
+        customer=user,
+        reason=DeliveryFailure.REFUSED,
+        forgiven=False,
+        created_at__gte=timezone.now() - COD_REFUSAL_WINDOW,
+    ).count()
+
+
+def cod_block_message(user):
+    """Why this shopper can't pay cash on delivery, or None if they can."""
+    if recent_refusals(user) < COD_REFUSAL_LIMIT:
+        return None
+    return (
+        f"Cash on delivery is unavailable on your account: {COD_REFUSAL_LIMIT} or "
+        f"more parcels were refused in the last {COD_REFUSAL_WINDOW.days} days. "
+        "Contact support if you think this is a mistake."
+    )
+
+
+def _notify_failed_return(mission):
+    """The store is the RECEIVER: they read the code out to the courier."""
+    store = mission.store_order.store
+    for member in Membership.objects.filter(store=store).select_related("user"):
+        _notify(
+            member.user,
+            f"An undelivered parcel from order #{mission.order_id} is coming back "
+            f"to {store.name}. Handover code for the courier: "
+            f"{mission.confirmation_code}",
+        )
+
+
+def incoming_failed_returns(store):
+    """Undelivered parcels a courier is carrying back to this store."""
+    return (
+        DeliveryClaim.objects.filter(
+            mission__kind=FAILED_RETURN_KIND,
+            mission__store_order__store=store,
+            status="picked_up",
+        )
+        .select_related("mission", "courier")
+        .order_by("picked_up_at")
+    )
+
+
+def _create_failed_return(store_order, courier):
+    """The courier already has the goods, so the trip back starts claimed and
+    picked up by them."""
+    order = store_order.order
+    store_address, store_contact = _store_location(store_order.store)
+    mission = DeliveryMission.objects.create(
+        kind=FAILED_RETURN_KIND,
+        order=order,
+        store_order=store_order,
+        pickup_address=order.shipping_address or "",
+        pickup_contact="Undelivered parcel, already with the courier",
+        dropoff_address=store_address,
+        dropoff_contact=store_contact,
+        items_snapshot=_items_snapshot([store_order]),
+        fee=RETURN_DROPOFF_FEE,
+    )
+    now = timezone.now()
+    DeliveryClaim.objects.create(
+        mission=mission,
+        courier=courier,
+        status="picked_up",
+        picked_up_at=now,
+        deadline=now + CLAIM_DURATION,
+    )
+    _notify_failed_return(mission)
+
+
+@transaction.atomic
+def fail_delivery(*, claim_id, user, reason, note=""):
+    """The shopper refused the parcel or couldn't be reached. No cash changes
+    hands; the courier is paid for the trip and takes each store's items back."""
+    release_expired_claims()
+    claim = _locked_claim(claim_id)
+    error = _claim_problem(claim, user)
+    if error:
+        return None, error
+    mission = claim.mission
+    if mission.kind != "dropoff" or claim.status != "picked_up":
+        return None, "Only a picked-up shopper delivery can be reported as failed."
+    if reason not in dict(DeliveryFailure.REASON_CHOICES):
+        return None, "Choose why the delivery failed."
+    note = (note or "").strip()
+    if len(note) > 255:
+        return None, "Keep the note under 255 characters."
+
+    order = Order.objects.select_for_update().get(pk=mission.order_id)
+    store_orders = list(
+        StoreOrder.objects.select_for_update()
+        .filter(order=order, status="Out for Delivery")
+        .order_by("pk")
+    )
+    if not store_orders:
+        return None, "Nothing on this order is out for delivery."
+
+    now = timezone.now()
+    claim.status = "failed"
+    claim.finished_at = now
+    claim.fee_earned = mission.fee
+    claim.save(update_fields=["status", "finished_at", "fee_earned"])
+    mission.status = "failed"
+    mission.completed_at = now
+    mission.save(update_fields=["status", "completed_at"])
+    payments_services.pay_courier(claim)
+
+    DeliveryFailure.objects.create(
+        order=order, customer=order.user, courier=user, reason=reason, note=note
+    )
+    for store_order in store_orders:
+        store_order.status = "Delivery Failed"
+        store_order.save(update_fields=["status"])
+        _create_failed_return(store_order, user)
+
+    label = dict(DeliveryFailure.REASON_CHOICES)[reason]
+    _notify(
+        order.user,
+        f"Delivery of order #{order.pk} failed ({label.lower()}). The items are "
+        "going back to the store and you have not been charged. Contact support "
+        "if this is wrong.",
+        sender=user,
+    )
+    blocked = cod_block_message(order.user)
+    if blocked and reason == DeliveryFailure.REFUSED:
+        _notify(order.user, blocked)
+    return claim, None
+
+
+def _finish_failed_return(mission, user):
+    """The store has the parcel back: put the units on sale again."""
+    store_order = StoreOrder.objects.select_for_update().get(pk=mission.store_order_id)
+    if store_order.status != "Delivery Failed":
+        return
+    for item in store_order.items.all():
+        if not item.product_id:
+            continue
+        product = Product.objects.select_for_update().get(pk=item.product_id)
+        product.current_stock = (product.current_stock or 0) + (item.quantity or 0)
+        product.sold = max((product.sold or 0) - (item.quantity or 0), 0)
+        product.save()
+    store_order.status = "Returned to Store"
+    store_order.save(update_fields=["status"])
+    _notify(
+        store_order.order.user,
+        f"Your undelivered items from order #{mission.order_id} are back at "
+        f"{store_order.store.name}.",
+        sender=user,
+    )

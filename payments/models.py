@@ -47,6 +47,11 @@ class Account(models.Model):
     balance = models.DecimalField(
         max_digits=14, decimal_places=2, default=Decimal("0.00")
     )
+    # Store treasuries only: what the store still owes the platform for
+    # refunds its balance couldn't cover. Taken back from its next sales.
+    debt = models.DecimalField(
+        max_digits=14, decimal_places=2, default=Decimal("0.00")
+    )
     created_at = models.DateTimeField(auto_now_add=True)
 
     class Meta:
@@ -96,6 +101,7 @@ class LedgerEntry(models.Model):
         ("return_check", "Return inspection"),
         ("return_refund", "Return refund"),
         ("return_fee", "Return delivery fee"),
+        ("debt_repayment", "Refund debt repaid"),
     ]
 
     account = models.ForeignKey(

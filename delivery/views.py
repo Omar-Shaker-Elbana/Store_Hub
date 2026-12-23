@@ -124,6 +124,25 @@ def complete_claim(request, claim_id):
 
 
 @courier_required
+def fail_claim(request, claim_id):
+    if request.method != "POST":
+        return redirect("delivery:claim_detail", claim_id=claim_id)
+    claim, error = services.fail_delivery(
+        claim_id=claim_id,
+        user=request.user,
+        reason=request.POST.get("reason", ""),
+        note=request.POST.get("note", ""),
+    )
+    if error:
+        messages.error(request, error)
+        return redirect("delivery:claim_detail", claim_id=claim_id)
+    messages.success(
+        request, "Delivery marked as failed. Take the parcel back to the store(s)."
+    )
+    return redirect("delivery:work_pool")
+
+
+@courier_required
 def release_claim(request, claim_id):
     if request.method != "POST":
         return redirect("delivery:claim_detail", claim_id=claim_id)

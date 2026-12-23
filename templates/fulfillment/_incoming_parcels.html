@@ -1,0 +1,12 @@
+{% if incoming_parcels %}
+  <div class="card" style="margin-bottom:20px">
+    <h3>Undelivered parcels coming back</h3>
+    <p class="subtext">Read the code to the courier once you have the items. Your stock is restored then.</p>
+    {% for claim in incoming_parcels %}
+      <div style="padding:10px 0;border-top:1px solid var(--border)">
+        <strong>Order #{{ claim.mission.order_id }}</strong> &middot; {{ claim.mission.item_count }} item{{ claim.mission.item_count|pluralize }} &middot; courier {{ claim.courier }}
+        <div>Handover code: <strong style="font-size:20px;letter-spacing:.12em">{{ claim.mission.confirmation_code }}</strong></div>
+      </div>
+    {% endfor %}
+  </div>
+{% endif %}

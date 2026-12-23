@@ -5,6 +5,7 @@
     <h1>Order #{{ order.id }}</h1>
     <p class="head-sub">{{ order.status }}. {{ order.shipping_address }}. <a href="{% url 'delivery:order_tracking' order.id %}">Track delivery</a></p>
   </div>
+  {% if order.delivery_failure %}<div class="card">Delivery failed: {{ order.delivery_failure.get_reason_display|lower }}. You have not been charged.</div>{% endif %}
   {% if window_closed %}<div class="card muted">The return window for this order has passed.</div>{% endif %}
   {% for so in store_orders %}
     <div class="card">

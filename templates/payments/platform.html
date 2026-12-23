@@ -21,7 +21,7 @@
         ${{ summary.in_flight|floatformat:2 }} of courier and packing pay is advanced for orders still in transit. Once they are delivered, the balance is
         <strong>${{ summary.balance_after_in_flight|floatformat:2 }}</strong>.
       {% else %}
-        Nothing is advanced right now: every courier and packing payment has been recovered through delivery fees.
+        Nothing is advanced for orders in transit right now.
       {% endif %}
     </div>
   </div>
@@ -35,6 +35,8 @@
     <div class="stat"><div class="s-label">Refunds paid by platform</div><div class="s-num bad">${{ summary.refunds_month|floatformat:2 }}</div><div class="s-sub">This month &middot; ${{ summary.refunds_total|floatformat:2 }} all time</div></div>
     <div class="stat"><div class="s-label">Return inspections</div><div class="s-num bad">${{ summary.inspection_month|floatformat:2 }}</div><div class="s-sub">This month &middot; ${{ summary.inspection_total|floatformat:2 }} all time</div></div>
     <div class="stat"><div class="s-label">Net this month</div><div class="s-num {% if summary.month_net < 0 %}bad{% else %}good{% endif %}">{% if summary.month_net < 0 %}&minus;${{ summary.month_net|cut:"-"|floatformat:2 }}{% else %}${{ summary.month_net|floatformat:2 }}{% endif %}</div><div class="s-sub">Since {{ summary.month_start|date:"M j" }}</div></div>
+    <div class="stat"><div class="s-label">Lost to failed deliveries</div><div class="s-num bad">${{ summary.failed_month|floatformat:2 }}</div><div class="s-sub">This month &middot; ${{ summary.failed_total|floatformat:2 }} all time</div></div>
+    <div class="stat"><div class="s-label">Owed by stores</div><div class="s-num">${{ summary.owed_by_stores|floatformat:2 }}</div><div class="s-sub">${{ summary.repaid_total|floatformat:2 }} repaid all time</div></div>
     <div class="stat"><div class="s-label">Orders settled</div><div class="s-num">{{ summary.orders_settled }}</div><div class="s-sub">All time</div></div>
   </div>
 
@@ -44,7 +46,7 @@
       Couriers ($20 per trip) and warehouse workers ($10 per package) are paid from this account the moment they finish.
       The shopper pays a delivery &amp; handling fee equal to exactly those costs ($20 &times; (stores + 1) + $10), collected with the order's cash on delivery.
       So every delivered order leaves this account with its 1% fee; orders still in transit cause short-lived advances.
-      Customers pay the courier trips on returns. An accepted return still costs this account the inspection pay, the 1% fee handed back and any refund the store's treasury can't cover.
+      Customers pay the courier trips on returns. An accepted return still costs this account the inspection pay, the 1% fee handed back and any refund the store's treasury can't cover, which the store repays from its next sales. A refused or failed delivery collects no cash, so its courier trips and packing are a loss.
     </p>
   </div>
 
@@ -97,7 +99,7 @@
 
   <div class="card">
     <h3>Store payroll</h3>
-    <p class="sub">Salaries and owner profit shares are paid from each store's treasury at the end of every month.</p>
+    <p class="sub">Salaries and owner profit shares are paid from each store's cleared earnings at the end of every month. Stores whose salaries are still waiting on held money are paid later.</p>
     <form method="post" action="{% url 'payments:run_payroll_now' %}" style="margin-bottom:16px">
       {% csrf_token %}
       <button type="submit" class="btn btn-ghost">Run payroll for this month now</button>

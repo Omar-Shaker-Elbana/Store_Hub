@@ -5,16 +5,17 @@ payouts running at the same time can never deadlock each other.
 """
 
 import calendar
-from datetime import date
+from datetime import date, timedelta
 from decimal import ROUND_DOWN, Decimal, InvalidOperation
 
 from django.db import IntegrityError, transaction
-from django.db.models import Count, Sum
+from django.db.models import Count, Q, Sum
 from django.utils import timezone
 
 from fulfillment.models import OrderClaim
 from merchant_interface.models import Membership
 from orders.models import Order, StoreOrder
+from returns.models import RETURN_WINDOW_DAYS, ReturnRequest
 
 from .models import Account, LedgerEntry, OrderSettlement, PayrollRun
 from .rates import (
@@ -206,10 +207,11 @@ def refund_return(return_request):
     """Give the customer back what they paid for the returned items.
 
     It reverses the sale: the platform hands back the 1% it took and the
-    store treasury hands back the rest. A treasury can never go below zero
-    (payroll may already have paid its balance out), so whatever the
-    treasury cannot cover is advanced by the platform. Idempotent per
-    return. Returns the customer's ledger entry (None if already refunded).
+    store treasury hands back the rest. A treasury can never go below zero,
+    so whatever it cannot cover is advanced by the platform and recorded as
+    the store's debt, which settle_order takes back from its next sales.
+    Idempotent per return. Returns the customer's ledger entry (None if
+    already refunded).
     """
     gross = money(return_request.amount)
     if gross <= 0:
@@ -224,6 +226,10 @@ def refund_return(return_request):
     owed_by_store = gross - platform_fee(gross)
     from_store = max(min(owed_by_store, treasury.balance), ZERO)
     from_platform = gross - from_store
+    shortfall = owed_by_store - from_store
+    if shortfall > 0:
+        treasury.debt += shortfall
+        treasury.save(update_fields=["debt"])
     order_id = return_request.order_id
     store_id = return_request.store_id
     if from_store > 0:
@@ -401,6 +407,22 @@ def settle_order(order_id):
             claim.wage_earned = commission
             claim.save(update_fields=["wage_earned"])
 
+        # After staff commission: that is the workers' pay, not the store's.
+        repay = min(treasury.debt, treasury.balance)
+        if repay > 0:
+            treasury.debt -= repay
+            treasury.save(update_fields=["debt"])
+            for account, amount in ((treasury, -repay), (platform, repay)):
+                _post(
+                    account,
+                    amount,
+                    "debt_repayment",
+                    f"{store} repays an earlier refund from order #{order.pk}",
+                    order_id=order.pk,
+                    store_id=store.pk,
+                    ref=ref,
+                )
+
         gross_total += gross
         fee_total += fee
 
@@ -420,6 +442,93 @@ def settle_order(order_id):
         platform_fee=fee_total,
         shipping_fee=shipping,
     )
+
+
+# ---------------------------------------------------------------------------
+# Earnings held until they can no longer be refunded
+# ---------------------------------------------------------------------------
+
+# A return in one of these states can still end in a refund.
+REFUNDABLE_RETURN_STATUSES = ("requested", "received")
+
+
+def _return_window():
+    return timedelta(days=RETURN_WINDOW_DAYS or 0)
+
+
+def held_earnings(store, balance, now=None, delivered_before=None):
+    """The part of a treasury `balance` that may not be paid out yet.
+
+    A delivered order's money is held while its return window is open. After
+    that, only the value of returns still waiting for a verdict stays held.
+    `delivered_before` (a date) limits the answer to orders delivered before it.
+    """
+    now = now or timezone.now()
+    cutoff = now - _return_window()
+    in_window = Q(pk__in=[])
+    if RETURN_WINDOW_DAYS is not None:
+        in_window = Q(order__delivered_at__gte=cutoff) | Q(
+            order__delivered_at__isnull=True, order__settlement__settled_at__gte=cutoff
+        )
+    store_orders = list(
+        StoreOrder.objects.filter(
+            store=store, status="Delivered", order__settlement__isnull=False
+        )
+        .filter(in_window | Q(returns__status__in=REFUNDABLE_RETURN_STATUSES))
+        .select_related("order", "order__settlement")
+        .distinct()
+    )
+    if delivered_before:
+        store_orders = [
+            so
+            for so in store_orders
+            if (so.order.delivered_at or so.order.settlement.settled_at).date()
+            < delivered_before
+        ]
+    if not store_orders:
+        return ZERO
+
+    # What is left of each order in this treasury.
+    left = dict(
+        LedgerEntry.objects.filter(
+            account__kind=Account.STORE,
+            account__store=store,
+            order_id__in=[so.order_id for so in store_orders],
+        )
+        .order_by()
+        .values_list("order_id")
+        .annotate(total=Sum("amount"))
+    )
+    pending = {}
+    for ret in ReturnRequest.objects.filter(
+        store=store, status__in=REFUNDABLE_RETURN_STATUSES
+    ):
+        value = ret.amount - platform_fee(ret.amount)
+        pending[ret.store_order_id] = pending.get(ret.store_order_id, ZERO) + value
+
+    total = ZERO
+    for so in store_orders:
+        remaining = max(left.get(so.order_id) or ZERO, ZERO)
+        delivered = so.order.delivered_at or so.order.settlement.settled_at
+        if RETURN_WINDOW_DAYS is not None and delivered >= cutoff:
+            total += remaining
+        else:
+            total += min(pending.get(so.pk, ZERO), remaining)
+
+    return min(total, max(balance, ZERO))
+
+
+def store_funds(store):
+    """Read-only figures for the store's pages."""
+    account = Account.objects.filter(kind=Account.STORE, store=store).first()
+    balance = account.balance if account else ZERO
+    held = held_earnings(store, balance)
+    return {
+        "balance": balance,
+        "held": held,
+        "available": balance - held,
+        "debt": account.debt if account else ZERO,
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -451,15 +560,20 @@ def _salary_for_month(membership, period):
 
 
 @transaction.atomic
-def run_payroll(store, period):
+def run_payroll(store, period, *, now=None):
     """Pay one store's month. Returns the PayrollRun, or None if that month
-    was already paid.
+    was already paid or has to wait for held money (see held_earnings).
 
-    1. Salaried managers/helpers are paid from the store treasury. If the
-       treasury can't cover everyone, each is paid the same fraction of what
-       they are owed (the shortfall is recorded on the run, not carried).
+    Only cleared money is paid out.
+    1. Salaried managers/helpers are paid from it. If it can't cover
+       everyone, each is paid the same fraction of what they are owed (the
+       shortfall is recorded on the run, not carried).
     2. Whatever is left is shared among the owners by their profit-share
        percentage. Any unallocated remainder stays in the treasury.
+
+    A shortfall is never carried, so while salaries can't be met and some of
+    this month's sales (or earlier ones) are still held, the month is left
+    unpaid and tried again later.
     """
     period = period.replace(day=1)
     treasury = _lock(store_account(store))
@@ -479,12 +593,18 @@ def run_payroll(store, period):
             owed.append((membership, amount))
     due = sum((amount for _, amount in owed), ZERO)
 
-    full = due <= treasury.balance
-    ratio = Decimal("1") if full or due == 0 else treasury.balance / due
+    spendable = treasury.balance - held_earnings(store, treasury.balance, now)
+    if due > spendable and held_earnings(
+        store, treasury.balance, now, delivered_before=next_month(period)
+    ):
+        return None
+
+    full = due <= spendable
+    ratio = Decimal("1") if full or due == 0 else spendable / due
     paid = ZERO
     for membership, amount in owed:
         pay = amount if full else (amount * ratio).quantize(CENT, rounding=ROUND_DOWN)
-        pay = min(pay, treasury.balance)
+        pay = min(pay, spendable - paid)
         if pay <= 0:
             continue
         wallet = _lock(user_account(membership.user))
@@ -507,14 +627,14 @@ def run_payroll(store, period):
         )
         paid += pay
 
-    pool = treasury.balance
+    pool = spendable - paid
     distributed = ZERO
     owners = Membership.objects.select_related("user").filter(
         store=store, role="owner", wage_type="percentage", wage__gt=0
     )
     for membership in owners.order_by("pk"):
         share = (pool * membership.wage / Decimal("100")).quantize(CENT, rounding=ROUND_DOWN)
-        share = min(share, treasury.balance)
+        share = min(share, pool - distributed)
         if share <= 0:
             continue
         wallet = _lock(user_account(membership.user))
@@ -546,6 +666,26 @@ def run_payroll(store, period):
     )
 
 
+def _unpaid_months(account):
+    """Unpaid months of one store's treasury, oldest first, never ending."""
+    last = PayrollRun.objects.filter(store=account.store).order_by("-period").first()
+    if last:
+        month = next_month(last.period)
+    else:
+        first_entry = account.entries.order_by("created_at", "id").first()
+        if first_entry is None:
+            return
+        month = first_entry.created_at.date().replace(day=1)
+    while True:
+        yield month
+        month = next_month(month)
+
+
+def _store_accounts(stores):
+    accounts = Account.objects.filter(kind=Account.STORE).select_related("store")
+    return accounts if stores is None else accounts.filter(store__in=stores)
+
+
 def close_due_payrolls(stores=None, now=None):
     """Pay every fully finished month that hasn't been paid yet.
 
@@ -553,41 +693,35 @@ def close_due_payrolls(stores=None, now=None):
     helpers) this is called opportunistically when a wallet or the platform
     page is opened. `python manage.py run_payroll` does the same from cron.
     """
-    today = (now or timezone.now()).date()
-    this_month = today.replace(day=1)
-    accounts = Account.objects.filter(kind=Account.STORE).select_related("store")
-    if stores is not None:
-        accounts = accounts.filter(store__in=stores)
-
+    this_month = (now or timezone.now()).date().replace(day=1)
     closed = 0
-    for account in accounts:
-        last = PayrollRun.objects.filter(store=account.store).order_by("-period").first()
-        if last:
-            month = next_month(last.period)
-        else:
-            first_entry = account.entries.order_by("created_at", "id").first()
-            if first_entry is None:
-                continue
-            month = first_entry.created_at.date().replace(day=1)
-        while month < this_month:
-            if run_payroll(account.store, month):
-                closed += 1
-            month = next_month(month)
+    for account in _store_accounts(stores):
+        for month in _unpaid_months(account):
+            # Stop at a waiting month too, so a later one is never paid first.
+            if month >= this_month or not run_payroll(account.store, month, now=now):
+                break
+            closed += 1
     return closed
 
 
 def run_payroll_now(stores=None, now=None):
-    """Early close: pay the *current* month right now (demos, mid-month
-    payouts). Months that already have a run are skipped."""
+    """Early close: pay everything up to the *current* month right now, from
+    cleared money only. A month whose salaries are waiting on held money is
+    skipped and paid later. Returns how many stores had the current month paid."""
     this_month = (now or timezone.now()).date().replace(day=1)
-    accounts = Account.objects.filter(kind=Account.STORE).select_related("store")
-    if stores is not None:
-        accounts = accounts.filter(store__in=stores)
     close_due_payrolls(stores=stores, now=now)
     ran = 0
-    for account in accounts:
-        if run_payroll(account.store, this_month):
-            ran += 1
+    for account in _store_accounts(stores):
+        months = _unpaid_months(account)
+        # A store with no sales yet has no unpaid months; still record one.
+        month = next(months, this_month)
+        while month <= this_month:
+            if not run_payroll(account.store, month, now=now):
+                break
+            if month == this_month:
+                ran += 1
+                break
+            month = next(months)
     return ran
 
 
@@ -663,9 +797,15 @@ def platform_summary():
 
     in_flight = (
         entries.filter(
-            kind__in=("delivery_trip", "packing"), order__settlement__isnull=True
+            kind__in=("delivery_trip", "packing"),
+            order__settlement__isnull=True,
+            order__delivery_failure__isnull=True,
         ).aggregate(t=Sum("amount"))["t"]
         or ZERO
+    )
+    # Trips and packing of orders that were never paid for: not coming back.
+    failed = entries.filter(
+        kind__in=("delivery_trip", "packing"), order__delivery_failure__isnull=False
     )
     month_net = (
         entries.filter(created_at__date__gte=month_start).aggregate(t=Sum("amount"))["t"]
@@ -694,6 +834,16 @@ def platform_summary():
         "balance_after_in_flight": platform.balance - in_flight,
         "month_net": month_net,
         "month_start": month_start,
+        "failed_total": -(failed.aggregate(t=Sum("amount"))["t"] or ZERO),
+        "failed_month": -(
+            failed.filter(created_at__date__gte=month_start).aggregate(t=Sum("amount"))["t"]
+            or ZERO
+        ),
+        "repaid_total": total("debt_repayment"),
+        "owed_by_stores": Account.objects.filter(kind=Account.STORE).aggregate(
+            t=Sum("debt")
+        )["t"]
+        or ZERO,
         "orders_settled": OrderSettlement.objects.count(),
     }
 

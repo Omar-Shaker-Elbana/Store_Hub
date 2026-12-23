@@ -94,5 +94,9 @@ def run_payroll_now(request):
     if ran:
         messages.success(request, f"Payroll paid for {ran} store(s) for the current month.")
     else:
-        messages.info(request, "Nothing to pay: every store's current month is already paid.")
+        messages.info(
+            request,
+            "Nothing paid: each store's current month is already paid or still "
+            "waiting for held earnings to clear.",
+        )
     return redirect("payments:platform")

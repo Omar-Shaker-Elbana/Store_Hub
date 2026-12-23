@@ -49,6 +49,8 @@ class StoreOrderStatusForm(forms.ModelForm):
             "Out for Delivery": set(),
             "Delivered": set(),
             "Cancelled": set(),
+            "Delivery Failed": set(),
+            "Returned to Store": set(),
         }
         if (
             current

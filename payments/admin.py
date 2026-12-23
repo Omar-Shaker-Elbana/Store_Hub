@@ -18,7 +18,7 @@ class ReadOnlyAdmin(admin.ModelAdmin):
 
 @admin.register(Account)
 class AccountAdmin(ReadOnlyAdmin):
-    list_display = ("id", "kind", "user", "store", "balance")
+    list_display = ("id", "kind", "user", "store", "balance", "debt")
     list_filter = ("kind",)
     search_fields = ("user__email", "user__username", "store__name")
 
