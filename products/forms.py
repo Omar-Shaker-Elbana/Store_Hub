@@ -1,6 +1,7 @@
 import difflib
 
 from django import forms
+from django.conf import settings
 from django.forms import inlineformset_factory
 from django.forms.formsets import DELETION_FIELD_NAME
 from django.forms.models import BaseInlineFormSet
@@ -22,6 +23,27 @@ class ProductForm(forms.ModelForm):
             "offer",
         ]
 
+    def clean_selling_price(self):
+        price = self.cleaned_data.get("selling_price")
+        if price is None:
+            raise forms.ValidationError("Selling price is required.")
+        if price <= 0:
+            raise forms.ValidationError("Selling price must be greater than zero.")
+        return price
+
+    def clean_offer(self):
+        offer = self.cleaned_data.get("offer")
+        if (
+            offer is not None
+            and offer >= 100
+            and not getattr(settings, "ALLOW_100_PERCENT_OFFER", True)
+        ):
+            raise forms.ValidationError(
+                "Free items are not enabled: an offer must be below 100% "
+                "(use 99.99% or less)."
+            )
+        return offer
+
     def clean(self):
         cleaned_data = super().clean()
         mfg = cleaned_data.get("manufacturing_price")
@@ -31,6 +53,18 @@ class ProductForm(forms.ModelForm):
                 "selling_price", "Selling price is below manufacturing price."
             )
         return cleaned_data
+
+
+class ProductUpdateForm(ProductForm):
+    """Edit form carrying the stock shown when the page was loaded (28).
+
+    The baseline lets the view apply the merchant's change as an adjustment
+    on top of live stock, so sales made while the form was open are preserved.
+    """
+
+    original_current_stock = forms.IntegerField(
+        required=False, widget=forms.HiddenInput()
+    )
 
 
 class SpecForm(forms.ModelForm):

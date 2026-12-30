@@ -52,6 +52,7 @@ class ReturnRequest(models.Model):
         ("rejected", "Rejected by the store"),
         ("appealed", "Under appeal"),
         ("returned", "Rejected — sent back to customer"),
+        ("returned_to_store", "Failed redelivery — back at store"),
         ("cancelled", "Cancelled"),
     )
     DECISION_CHOICES = (
@@ -61,7 +62,13 @@ class ReturnRequest(models.Model):
     # A return in one of these states still "uses up" its units: they cannot
     # be returned a second time. (A rejected return keeps its units spent: the
     # merchant judged the item unreturnable and it went back to the customer.)
-    OPEN_STATUSES = ("requested", "received", "rejected", "appealed")
+    OPEN_STATUSES = (
+        "requested",
+        "received",
+        "rejected",
+        "appealed",
+        "returned_to_store",
+    )
 
     REASON_CHOICES = (
         ("damaged", "It arrived damaged or defective"),
@@ -84,7 +91,7 @@ class ReturnRequest(models.Model):
         OrderItem, on_delete=models.CASCADE, related_name="returns"
     )
     customer = models.ForeignKey(
-        User, on_delete=models.CASCADE, related_name="return_requests"
+        User, on_delete=models.PROTECT, related_name="return_requests"
     )
 
     # Snapshots, so later product edits can't change what a return is worth.
@@ -97,7 +104,7 @@ class ReturnRequest(models.Model):
     )
     # The customer's own description.
     reason = models.TextField(blank=True, max_length=500)
-    status = models.CharField(max_length=10, choices=STATUS_CHOICES, default="requested")
+    status = models.CharField(max_length=20, choices=STATUS_CHOICES, default="requested")
 
     decision = models.CharField(
         max_length=10, choices=DECISION_CHOICES, null=True, blank=True
@@ -145,6 +152,21 @@ class ReturnRequest(models.Model):
         related_name="decided_return_appeals",
     )
     appeal_decided_at = models.DateTimeField(null=True, blank=True)
+
+    # How many times a failed customer pickup was rescheduled (18).
+    pickup_reschedules = models.PositiveSmallIntegerField(default=0)
+
+    # For "wrong item" / mismatched returns: record what actually came back and
+    # only restock that recorded product (never the ordered product automatically).
+    received_product = models.ForeignKey(
+        "products.Product",
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="received_returns",
+    )
+    received_product_name = models.CharField(max_length=100, blank=True)
+    received_quantity = models.PositiveIntegerField(null=True, blank=True)
 
     created_at = models.DateTimeField(auto_now_add=True)
     received_at = models.DateTimeField(null=True, blank=True)
@@ -208,7 +230,11 @@ class ReturnClaim(models.Model):
         ReturnRequest, on_delete=models.CASCADE, related_name="claims"
     )
     membership = models.ForeignKey(
-        Membership, on_delete=models.CASCADE, related_name="return_claims"
+        Membership,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="return_claims",
     )
     claimant = models.ForeignKey(
         User, on_delete=models.CASCADE, related_name="return_claims"
@@ -244,3 +270,51 @@ class ReturnClaim(models.Model):
         if self.status != "claimed":
             return timedelta(0)
         return max(self.deadline - timezone.now(), timedelta(0))
+
+
+class ReturnDeliveryFailure(models.Model):
+    """A courier's failed return pickup or failed redelivery (18)."""
+
+    PICKUP = "return_pickup"
+    REDELIVERY = "return_dropoff"
+    KINDS = ((PICKUP, "Return pickup"), (REDELIVERY, "Return re-delivery"))
+
+    PICKUP_REASON_CHOICES = (
+        ("unreachable", "Couldn't reach the customer"),
+        ("not_ready", "Item wasn't ready for collection"),
+        ("refused_handover", "Customer wouldn't hand over the item"),
+        ("wrong_address", "Couldn't find the address"),
+        ("other", "Other reason"),
+    )
+    REDELIVERY_REASON_CHOICES = (
+        ("unreachable", "Couldn't reach the customer"),
+        ("refused", "Customer refused the redelivery"),
+        ("wrong_address", "Couldn't find the address"),
+        ("other", "Other reason"),
+    )
+
+    return_request = models.ForeignKey(
+        ReturnRequest, on_delete=models.CASCADE, related_name="delivery_failures"
+    )
+    mission = models.ForeignKey(
+        "delivery.DeliveryMission",
+        on_delete=models.CASCADE,
+        related_name="return_failures",
+    )
+    courier = models.ForeignKey(
+        User, on_delete=models.SET_NULL, null=True, related_name="+"
+    )
+    kind = models.CharField(max_length=16, choices=KINDS)
+    reason = models.CharField(max_length=20)
+    note = models.CharField(max_length=255, blank=True)
+    # On a failed redelivery: the re-delivery fee that was waived because the
+    # customer never got the item back. Ownership stays with the store.
+    fee_waived = models.DecimalField(max_digits=8, decimal_places=2, default=Decimal("0.00"))
+    rescheduled = models.BooleanField(default=False)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ["-created_at"]
+
+    def __str__(self):
+        return f"Return #{self.return_request_id} {self.kind}: {self.reason}"

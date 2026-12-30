@@ -2,6 +2,8 @@ from decimal import Decimal
 
 from django.conf import settings
 from django.db import models
+from django.db.models import F
+from django.db.models.deletion import ProtectedError
 
 from merchant_interface.models import Store
 
@@ -35,7 +37,7 @@ class Account(models.Model):
 
     kind = models.CharField(max_length=8, choices=KIND_CHOICES)
     user = models.OneToOneField(
-        User, on_delete=models.CASCADE, null=True, blank=True, related_name="wallet"
+        User, on_delete=models.PROTECT, null=True, blank=True, related_name="wallet"
     )
     store = models.OneToOneField(
         Store,
@@ -82,6 +84,26 @@ class Account(models.Model):
             return f"{self.store} treasury"
         return f"{self.user} wallet"
 
+    def delete(self, *args, **kwargs):
+        if self.pk and self.entries.exists():
+            raise ProtectedError(
+                "Accounts with ledger history cannot be deleted.", {self}
+            )
+        return super().delete(*args, **kwargs)
+
+
+class LedgerEntryQuerySet(models.QuerySet):
+    def delete(self):
+        raise ProtectedError(
+            "Ledger entries are append-only and cannot be deleted.",
+            list(self[:1]),
+        )
+
+
+class LedgerEntryManager(models.Manager):
+    def get_queryset(self):
+        return LedgerEntryQuerySet(self.model, using=self._db)
+
 
 class LedgerEntry(models.Model):
     """One line of an account's history. Append-only: the balance is always
@@ -92,6 +114,7 @@ class LedgerEntry(models.Model):
         ("delivery_trip", "Delivery trip"),
         ("packing", "Package packed"),
         ("commission", "Order commission"),
+        ("commission_reversal", "Commission reversed on refund"),
         ("salary", "Monthly salary"),
         ("profit_share", "Profit share"),
         ("withdrawal", "Withdrawal"),
@@ -105,9 +128,9 @@ class LedgerEntry(models.Model):
     ]
 
     account = models.ForeignKey(
-        Account, on_delete=models.CASCADE, related_name="entries"
+        Account, on_delete=models.PROTECT, related_name="entries"
     )
-    kind = models.CharField(max_length=16, choices=KIND_CHOICES)
+    kind = models.CharField(max_length=20, choices=KIND_CHOICES)
     # Signed: positive = money in, negative = money out.
     amount = models.DecimalField(max_digits=12, decimal_places=2)
     balance_after = models.DecimalField(max_digits=14, decimal_places=2)
@@ -131,6 +154,8 @@ class LedgerEntry(models.Model):
     ref = models.CharField(max_length=80, blank=True)
     created_at = models.DateTimeField(auto_now_add=True)
 
+    objects = LedgerEntryManager()
+
     class Meta:
         ordering = ["-created_at", "-id"]
         indexes = [
@@ -148,6 +173,11 @@ class LedgerEntry(models.Model):
     def __str__(self):
         return f"{self.get_kind_display()} {self.amount} -> {self.account}"
 
+    def delete(self, *args, **kwargs):
+        raise ProtectedError(
+            "Ledger entries are append-only and cannot be deleted.", {self}
+        )
+
 
 class OrderSettlement(models.Model):
     """Written once per order, when its drop-off is delivered and the courier
@@ -155,7 +185,7 @@ class OrderSettlement(models.Model):
     as "commission earned on order #N", and it makes settling idempotent."""
 
     order = models.OneToOneField(
-        "orders.Order", on_delete=models.CASCADE, related_name="settlement"
+        "orders.Order", on_delete=models.PROTECT, related_name="settlement"
     )
     gross_sales = models.DecimalField(max_digits=12, decimal_places=2)
     platform_fee = models.DecimalField(max_digits=12, decimal_places=2)
@@ -174,7 +204,7 @@ class PayrollRun(models.Model):
     Unique per store+month so a month can never be paid twice."""
 
     store = models.ForeignKey(
-        Store, on_delete=models.CASCADE, related_name="payroll_runs"
+        Store, on_delete=models.PROTECT, related_name="payroll_runs"
     )
     period = models.DateField()
     salaries_due = models.DecimalField(
@@ -202,3 +232,124 @@ class PayrollRun(models.Model):
     @property
     def salary_shortfall(self):
         return self.salaries_due - self.salaries_paid
+
+
+class CourierCash(models.Model):
+    """Per-courier record of shopper cash physically held before remittance.
+
+    `collected` and `remitted` are running totals mirroring the append-only
+    CourierCashEntry ledger; `outstanding` is always collected - remitted, so
+    collected = remitted + outstanding always holds.
+    """
+
+    courier = models.OneToOneField(
+        User, on_delete=models.PROTECT, related_name="courier_cash"
+    )
+    collected = models.DecimalField(
+        max_digits=14, decimal_places=2, default=Decimal("0.00")
+    )
+    remitted = models.DecimalField(
+        max_digits=14, decimal_places=2, default=Decimal("0.00")
+    )
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        constraints = [
+            models.CheckConstraint(
+                condition=models.Q(collected__gte=0),
+                name="payments_courier_cash_collected_not_negative",
+            ),
+            models.CheckConstraint(
+                condition=models.Q(remitted__gte=0) & models.Q(remitted__lte=F("collected")),
+                name="payments_courier_cash_remitted_within_collected",
+            ),
+        ]
+
+    @property
+    def outstanding(self):
+        return self.collected - self.remitted
+
+    def __str__(self):
+        return f"{self.courier} cash owed: {self.outstanding}"
+
+
+class CourierRemittance(models.Model):
+    """One handover of collected cash from a courier to the platform."""
+
+    courier = models.ForeignKey(
+        User, on_delete=models.PROTECT, related_name="remittances"
+    )
+    amount = models.DecimalField(max_digits=12, decimal_places=2)
+    note = models.CharField(max_length=255, blank=True)
+    recorded_by = models.ForeignKey(
+        User,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="recorded_remittances",
+    )
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ["-created_at", "-id"]
+
+    def __str__(self):
+        return f"Remittance of {self.amount} by {self.courier}"
+
+
+class CourierCashEntry(models.Model):
+    """Append-only ledger of cash collections and remittances per courier."""
+
+    COLLECTION = "collection"
+    REMITTANCE = "remittance"
+    KIND_CHOICES = [
+        (COLLECTION, "Cash collected"),
+        (REMITTANCE, "Cash remitted"),
+    ]
+
+    courier = models.ForeignKey(
+        User, on_delete=models.PROTECT, related_name="cash_entries"
+    )
+    kind = models.CharField(max_length=12, choices=KIND_CHOICES)
+    amount = models.DecimalField(max_digits=12, decimal_places=2)
+    description = models.CharField(max_length=255, blank=True)
+    claim = models.ForeignKey(
+        "delivery.DeliveryClaim",
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="cash_entries",
+    )
+    remittance = models.ForeignKey(
+        CourierRemittance,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="cash_entries",
+    )
+    order = models.ForeignKey(
+        "orders.Order",
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="cash_entries",
+    )
+    ref = models.CharField(max_length=80, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ["-created_at", "-id"]
+        constraints = [
+            models.CheckConstraint(
+                condition=models.Q(amount__gt=0),
+                name="payments_courier_cash_entry_amount_positive",
+            ),
+            models.UniqueConstraint(
+                fields=["courier", "kind", "ref"],
+                condition=~models.Q(ref=""),
+                name="payments_one_courier_cash_entry_per_ref",
+            ),
+        ]
+
+    def __str__(self):
+        return f"{self.get_kind_display()} {self.amount} -> {self.courier}"

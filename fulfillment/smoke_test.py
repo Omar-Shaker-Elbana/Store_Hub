@@ -9,38 +9,51 @@ Safe to re-run: the store/users/product are get_or_create'd, so repeated
 runs just add another order to a growing, realistic order history instead
 of erroring on duplicate data.
 
-Usage:
+Usage (after `python manage.py migrate`):
     python manage.py shell -c "exec(open('fulfillment/smoke_test.py').read())"
 
-After it runs, the printed credentials let you log into the actual
-browser (http://127.0.0.1:8000/ or whatever port you're running on) as
-any of these demo users and click through the same flow by hand.
+After the first run, the generated credentials printed below let you log
+into the actual browser (http://127.0.0.1:8000/ or whatever port you're
+running on) as any of these demo users and click through the same flow by
+hand. Later runs reuse those users without changing their passwords.
 """
 
+import secrets
+from datetime import timedelta
 from decimal import Decimal
 
 from django.conf import settings
 from django.contrib.auth import get_user_model
 from django.contrib.messages import get_messages
+from django.db import connection
 from django.test import Client
 from django.test.utils import setup_test_environment
 from django.urls import reverse
 from django.utils import timezone
-from datetime import timedelta
 
+from fulfillment.models import OrderClaim
 from merchant_interface.models import Membership, Niche, Store
 from orders.models import Order, OrderItem, StoreOrder
 from products.models import Category, Product
-from fulfillment.models import OrderClaim
-from fulfillment import services
 
-if "testserver" not in settings.ALLOWED_HOSTS:
-    settings.ALLOWED_HOSTS.append("testserver")
+required_tables = {"merchant_interface_store", "orders_order", "fulfillment_orderclaim"}
+missing_tables = required_tables - set(connection.introspection.table_names())
+if missing_tables:
+    raise RuntimeError(
+        "Database is not migrated (missing: "
+        + ", ".join(sorted(missing_tables))
+        + "). Run `python manage.py migrate` first."
+    )
+
+# The test Client sends http://testserver requests; production settings may
+# otherwise 301 every request to HTTPS and reject the test host.
+settings.ALLOWED_HOSTS = list(settings.ALLOWED_HOSTS) + ["testserver"]
+settings.SECURE_SSL_REDIRECT = False
 
 setup_test_environment()
 
 User = get_user_model()
-DEMO_PASSWORD = "DemoPass123!"
+new_credentials = []
 
 
 # ---------------------------------------------------------------------------
@@ -84,8 +97,10 @@ def get_or_create_user(username):
         username=username, defaults={"email": f"{username}@example.com"}
     )
     if created:
-        user.set_password(DEMO_PASSWORD)
+        password = secrets.token_urlsafe(12)
+        user.set_password(password)
         user.save()
+        new_credentials.append((username, password))
     return user
 
 owner = get_or_create_user("demo_owner")
@@ -132,10 +147,16 @@ second_store_order = StoreOrder.objects.create(order=second_order, store=store, 
 OrderItem.objects.create(store_order=second_store_order, product=product, quantity=1, price_at_purchase=Decimal("15.00"))
 
 print(f"Store:            {store.name}  (id={store.id})")
-print(f"Owner:            {owner.username} / {DEMO_PASSWORD}")
-print(f"Manager:          {manager.username} / {DEMO_PASSWORD}  (percentage, 20%)")
-print(f"Helper 1:         {helper1.username} / {DEMO_PASSWORD}  (percentage, 10%)")
-print(f"Helper 2:         {helper2.username} / {DEMO_PASSWORD}  (salary)")
+print(f"Owner:            {owner.username}")
+print(f"Manager:          {manager.username}  (percentage, 20%)")
+print(f"Helper 1:         {helper1.username}  (percentage, 10%)")
+print(f"Helper 2:         {helper2.username}  (salary)")
+if new_credentials:
+    print("Generated passwords for new demo users (shown once):")
+    for username, password in new_credentials:
+        print(f"    {username}: {password}")
+else:
+    print("Demo users already exist; passwords were left unchanged.")
 print(f"Order to claim:   #{order.id} / StoreOrder #{store_order.id}  ($45.00, 3x Demo Widget)")
 print(f"Order to expire:  #{second_order.id} / StoreOrder #{second_store_order.id}  ($15.00, 1x Demo Widget)")
 
@@ -291,5 +312,8 @@ for m in response.context["staff_wallets"]:
 
 
 section("DONE")
-print("Log into the browser with any of the credentials printed above to click through")
-print(f"the same flow by hand, starting at:  /fulfillment/store/{store.id}/pool/")
+if new_credentials:
+    print("Log into the browser with the generated credentials printed above to")
+else:
+    print("Log into the browser as one of the demo users above to")
+print(f"click through the same flow by hand, starting at:  /fulfillment/store/{store.id}/pool/")

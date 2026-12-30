@@ -31,8 +31,23 @@ class OrderClaim(models.Model):
     store_order = models.ForeignKey(
         StoreOrder, on_delete=models.CASCADE, related_name="claims"
     )
+    # SET_NULL + pay-term snapshots: removing a membership never deletes the
+    # claim or the commission it earned.
     membership = models.ForeignKey(
-        Membership, on_delete=models.CASCADE, related_name="claims"
+        Membership,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="claims",
+    )
+    role_at_claim = models.CharField(
+        max_length=7, choices=Membership.ROLE_CHOICES, null=True, blank=True
+    )
+    wage_type_at_claim = models.CharField(
+        max_length=10, choices=Membership.WAGE_CHOICES, null=True, blank=True
+    )
+    wage_at_claim = models.DecimalField(
+        max_digits=10, decimal_places=2, null=True, blank=True
     )
     claimant = models.ForeignKey(
         User, on_delete=models.CASCADE, related_name="fulfillment_claims"

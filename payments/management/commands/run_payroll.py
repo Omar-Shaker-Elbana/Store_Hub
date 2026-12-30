@@ -13,13 +13,13 @@ class Command(BaseCommand):
         parser.add_argument(
             "--current",
             action="store_true",
-            help="Also pay the current, unfinished month right now (early close).",
+            help="Run an immediate close of finished months (never pays an unfinished month).",
         )
 
     def handle(self, *args, **options):
         if options["current"]:
             ran = services.run_payroll_now()
-            self.stdout.write(self.style.SUCCESS(f"Paid {ran} store-month(s) incl. the current month."))
+            self.stdout.write(self.style.SUCCESS(f"Paid {ran} finished store-month(s)."))
         else:
             closed = services.close_due_payrolls()
             self.stdout.write(self.style.SUCCESS(f"Paid {closed} finished store-month(s)."))

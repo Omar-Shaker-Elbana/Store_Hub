@@ -1,0 +1,12 @@
+[Unit]
+Description=StoreHub scheduled payroll run (finished months only)
+After=network-online.target
+
+[Service]
+Type=oneshot
+# Adjust WorkingDirectory and EnvironmentFile to match the deployment.
+WorkingDirectory=/srv/storehub
+EnvironmentFile=/srv/storehub/.env
+ExecStart=/srv/storehub/venv/bin/python manage.py run_payroll
+# Safe to run repeatedly and concurrently: payroll locks each store treasury
+# and enforces a unique (store, period) PayrollRun row.

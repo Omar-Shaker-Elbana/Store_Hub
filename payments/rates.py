@@ -40,6 +40,10 @@ RETURN_REDELIVERY_FEE = COURIER_TRIP_FEE
 # the store if the item was at fault.
 RETURN_PICKUP_CHARGE = COURIER_TRIP_FEE
 
+# Maximum cash a courier may hold before remitting it. A courier at or above
+# this balance cannot claim another cash-collecting mission.
+COURIER_CASH_LIMIT = Decimal("5000.00")
+
 CENT = Decimal("0.01")
 
 

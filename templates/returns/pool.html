@@ -33,10 +33,34 @@
       {% if c.return_request.claims_seller_fault %}
         <p class="sub">The customer says the item is at fault. If you agree, the store pays the ${{ trip_fee|floatformat:2 }} return trip. If it's fine, the fee comes out of their refund. They can appeal that or a rejection.</p>
       {% endif %}
-      <form method="post" action="{% url 'returns:finish_inspection' c.id %}" class="withdraw-row">
+      <form method="post" action="{% url 'returns:finish_inspection' c.id %}" class="withdraw-row" style="flex-wrap:wrap;align-items:flex-end">
         {% csrf_token %}
         {# Stops Enter in the note from picking a verdict. #}
         <button type="submit" disabled hidden></button>
+
+        {% if c.return_request.reason_code == "wrong_item" %}
+          <div style="width:100%;font-size:12px;color:#b45309;background:#fffbeb;border:1px solid #fde68a;padding:8px 10px;border-radius:8px">
+            Wrong item: the ordered product will <strong>not</strong> be restocked automatically. Record what actually came back and adjust that product's stock.
+          </div>
+          <label style="display:flex;flex-direction:column;gap:4px;min-width:220px">
+            <span class="sub" style="margin:0">Received product</span>
+            <select name="received_product_id" class="control">
+              <option value="">-- no stock adjustment --</option>
+              {% for p in store_products %}
+                <option value="{{ p.id }}"{% if c.return_request.order_item.product_id == p.id %} selected{% endif %}>{{ p.name }} (stock {{ p.current_stock }})</option>
+              {% endfor %}
+            </select>
+          </label>
+          <label style="display:flex;flex-direction:column;gap:4px;min-width:180px">
+            <span class="sub" style="margin:0">Or describe what came back</span>
+            <input name="received_product_name" maxlength="100" class="control" placeholder="e.g. another item, not in store" aria-label="Received item description">
+          </label>
+          <label style="display:flex;flex-direction:column;gap:4px;width:140px">
+            <span class="sub" style="margin:0">Received qty</span>
+            <input name="received_quantity" type="number" min="1" value="{{ c.return_request.quantity }}" class="control" aria-label="Received quantity">
+          </label>
+        {% endif %}
+
         {% if c.return_request.claims_seller_fault %}
           <input name="note" maxlength="500" class="control grow" placeholder="Note (required unless you accept the fault)" aria-label="Note">
           <button class="btn" name="decision" value="accepted">Accept, item is at fault</button>

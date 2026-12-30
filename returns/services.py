@@ -25,6 +25,7 @@ from datetime import timedelta
 
 from django.contrib.auth import get_user_model
 from django.db import transaction
+from django.db.models import Sum
 from django.utils import timezone
 from django.utils.formats import date_format
 
@@ -67,7 +68,7 @@ def _notify(recipient, message, sender=None):
 
 
 def _notify_store(store, message, roles=None, exclude_user=None):
-    members = Membership.objects.filter(store=store).select_related("user")
+    members = Membership.objects.filter(store=store, is_active=True).select_related("user")
     if roles:
         members = members.filter(role__in=roles)
     for member in members:
@@ -77,7 +78,7 @@ def _notify_store(store, message, roles=None, exclude_user=None):
 
 def is_store_member(user, store):
     return user.is_authenticated and Membership.objects.filter(
-        user=user, store=store
+        user=user, store=store, is_active=True
     ).exists()
 
 
@@ -87,7 +88,7 @@ def eligible_membership(user, store):
     if not user.is_authenticated:
         return None
     return Membership.objects.filter(
-        user=user, store=store, role__in=STAFF_ROLES
+        user=user, store=store, role__in=STAFF_ROLES, is_active=True
     ).first()
 
 
@@ -160,7 +161,7 @@ def file_return(*, order_item_id, user, quantity, reason="", reason_code="change
     if item.price_at_purchase is None or item.price_at_purchase <= 0:
         return None, "This item has no recorded price, so it can't be returned here."
 
-    members = Membership.objects.filter(store=store_order.store, role__in=STAFF_ROLES)
+    members = Membership.objects.filter(store=store_order.store, role__in=STAFF_ROLES, is_active=True)
     if members.filter(user=user).exists() and not members.exclude(user=user).exists():
         return None, (
             "You're the only person at this store, so nobody else could inspect "
@@ -249,7 +250,15 @@ def on_mission_picked_up(mission, courier):
     ret = mission.return_request
     if ret is None:
         return
-    if mission.kind == "return_pickup":
+    if mission.kind == "return_to_store":
+        _notify_store(
+            ret.store,
+            f"A failed redelivery of return #{ret.pk} ({ret.quantity} x "
+            f"{ret.product_name}) is coming back to your store. Handover code "
+            f"for the courier: {mission.confirmation_code}",
+            roles=STAFF_ROLES,
+        )
+    elif mission.kind == "return_pickup":
         _notify(
             ret.customer,
             f"A courier collected your return #{ret.pk} and is taking it to "
@@ -279,6 +288,27 @@ def on_mission_completed(mission, claim, courier):
     if mission.return_request_id is None:
         return
     ret = ReturnRequest.objects.select_for_update().get(pk=mission.return_request_id)
+
+    if mission.kind == "return_to_store":
+        if ret.status not in ("rejected", "appealed"):
+            return
+        ret.status = "returned_to_store"
+        ret.completed_at = timezone.now()
+        ret.save(update_fields=["status", "completed_at"])
+        _notify(
+            ret.customer,
+            f"Your rejected return #{ret.pk} is back at {ret.store.name}. "
+            "The re-delivery fee was waived and the store owns the item.",
+            sender=courier,
+        )
+        _notify_store(
+            ret.store,
+            f"Return #{ret.pk} is back at your store after a failed redelivery. "
+            "Your store owns the item and decides whether to restock it; the "
+            "customer was not charged the re-delivery fee.",
+            roles=STAFF_ROLES,
+        )
+        return
 
     if mission.kind == "return_pickup":
         if ret.status != "requested":
@@ -414,19 +444,36 @@ def release_claim(*, claim_id, user):
     return claim, None
 
 
+def _restock_product(product, quantity):
+    """Put returned units of a known product back on the shelf."""
+    if not product or not quantity:
+        return
+    product.current_stock = (product.current_stock or 0) + quantity
+    product.sold = max((product.sold or 0) - quantity, 0)
+    product.save(update_fields=["current_stock", "sold", "last_updated"])
+
+
 def _restock(item, quantity):
     """Good returned units go back on the shelf (mirrors what a cancelled
     order does: stock back up, sold back down)."""
-    if not item.product_id:
+    if not item or not item.product_id or not quantity:
         return
     product = Product.objects.select_for_update().get(pk=item.product_id)
-    product.current_stock = (product.current_stock or 0) + quantity
-    product.sold = max((product.sold or 0) - quantity, 0)
-    product.save()
+    _restock_product(product, quantity)
 
 
 @transaction.atomic
-def finish_inspection(*, claim_id, user, accepted, note="", no_fault=False):
+def finish_inspection(
+    *,
+    claim_id,
+    user,
+    accepted,
+    note="",
+    no_fault=False,
+    received_product_id=None,
+    received_product_name="",
+    received_quantity=None,
+):
     """Record the merchant's verdict.
 
     The inspector is paid RETURN_CHECK_FEE_PER_ITEM per returned unit either
@@ -434,6 +481,9 @@ def finish_inspection(*, claim_id, user, accepted, note="", no_fault=False):
     accepting means the store pays the return trip, unless `no_fault` says the
     item was fine, in which case it comes out of the refund. Rejected: a note
     is required, and the trip back opens once the appeal window has passed.
+
+    Wrong-item returns never auto-restock the ordered product; the inspector
+    records what actually came back and that recorded product is adjusted.
     """
     claim = (
         ReturnClaim.objects.select_for_update()
@@ -470,6 +520,39 @@ def finish_inspection(*, claim_id, user, accepted, note="", no_fault=False):
     if accepted and no_fault and not ret.claims_seller_fault:
         return None, "This customer didn't say the item was at fault."
 
+    # Validate wrong-item received stock before recording any payout/refund.
+    received_product = None
+    received_qty = None
+    if accepted and ret.reason_code == "wrong_item":
+        # Wrong item: never restock the ordered product automatically.
+        # The inspector records what actually came back and adjusts that stock.
+        raw_product = received_product_id
+        if raw_product in (None, "", "0"):
+            received_product = None
+        else:
+            try:
+                received_product_id_int = int(raw_product)
+            except (TypeError, ValueError):
+                return None, "Choose the product that was received back."
+            received_product = (
+                Product.objects.select_for_update()
+                .filter(pk=received_product_id_int, store_id=ret.store_id, is_active=True)
+                .first()
+            )
+            if received_product is None:
+                return None, "Choose a product from this store that was received back."
+        try:
+            received_qty = int(received_quantity) if received_quantity not in (None, "") else ret.quantity
+        except (TypeError, ValueError):
+            return None, "Enter a valid received quantity."
+        if received_qty < 1:
+            return None, "Received quantity must be at least 1."
+        ret.received_product = received_product
+        ret.received_product_name = (
+            received_product.name if received_product else (received_product_name or "").strip()
+        )
+        ret.received_quantity = received_qty
+
     now = timezone.now()
     claim.status = "finished"
     claim.finished_at = now
@@ -484,19 +567,43 @@ def finish_inspection(*, claim_id, user, accepted, note="", no_fault=False):
     if accepted:
         ret.decision = "accepted"
         _refund(ret, seller_at_fault=ret.claims_seller_fault and not no_fault, now=now)
-        if not (ret.seller_at_fault and ret.reason_code == "damaged"):
+
+        restocked_note = ""
+        if ret.reason_code == "wrong_item":
+            if received_product is not None:
+                _restock_product(received_product, received_qty)
+                restocked_note = (
+                    f" The received item recorded was {received_product.name} "
+                    f"(x{received_qty}) and its stock was adjusted."
+                )
+            else:
+                restocked_note = (
+                    " The ordered product was not restocked automatically because the "
+                    "wrong item was returned; no stock was adjusted."
+                )
+        elif not (ret.seller_at_fault and ret.reason_code == "damaged"):
             _restock(ret.order_item, ret.quantity)
+
         message = (
             f"Your return #{ret.pk} was accepted: ${ret.refund_amount} was added "
-            "to your wallet."
+            "to your wallet." + restocked_note
         )
         if ret.fee_deducted:
             ret.appeal_deadline = now + APPEAL_WINDOW
-            ret.save(update_fields=["appeal_deadline"])
+            ret.save(update_fields=["appeal_deadline", "received_product", "received_product_name", "received_quantity"])
             message += (
                 f" The store found nothing wrong ({note}), so the "
                 f"${ret.fee_deducted} return trip came out of your refund. You can "
                 f"appeal until {_when(ret.appeal_deadline)}."
+            )
+        else:
+            ret.save(update_fields=["received_product", "received_product_name", "received_quantity"])
+        ret.order.refresh_from_db()
+        if ret.order.delivery_fee_refunded > 0:
+            message += (
+                f" Every item was returned for seller fault, so the "
+                f"${ret.order.delivery_fee_refunded} delivery fee was refunded "
+                "to your wallet too."
             )
         _notify(ret.customer, message, sender=user)
     else:
@@ -548,6 +655,26 @@ def _refund(ret, *, seller_at_fault, now):
             ret.fee_deducted = payments_services.deduct_return_trip_fee(ret)
     ret.refund_amount = money(ret.amount) - ret.fee_deducted
     ret.save(update_fields=["fee_deducted", "refund_amount"])
+    if seller_at_fault and _every_unit_returned_for_seller_fault(ret):
+        payments_services.refund_delivery_fee(ret.order)
+
+
+def _every_unit_returned_for_seller_fault(ret):
+    """True once every ordered unit is covered by an accepted seller-fault
+    return, so the delivery fee refund rule (21) applies."""
+    ordered = sum(
+        item.quantity or 0
+        for item in OrderItem.objects.filter(store_order__order_id=ret.order_id).exclude(
+            store_order__status="Cancelled"
+        )
+    )
+    returned = (
+        ReturnRequest.objects.filter(
+            order_id=ret.order_id, status="refunded", seller_at_fault=True
+        ).aggregate(total=Sum("quantity"))["total"]
+        or 0
+    )
+    return ordered > 0 and returned >= ordered
 
 
 @transaction.atomic

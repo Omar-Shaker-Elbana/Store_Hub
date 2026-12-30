@@ -12,6 +12,7 @@ and proves the two guarantees that matter:
 from datetime import date, datetime, time, timedelta
 from decimal import Decimal
 from io import StringIO
+from unittest.mock import patch
 
 from django.core.management import call_command
 from django.db import IntegrityError, transaction
@@ -283,9 +284,10 @@ class PaidWorkTests(DeliveryTestCase):
     def test_a_claim_with_no_fee_pays_nothing(self):
         order, [so] = self.order_with_stores(1)
         claim = self.deliver_pickup(so)
-        LedgerEntry.objects.all().delete()
+        entries_before = LedgerEntry.objects.count()
         claim.fee_earned = None
         self.assertIsNone(services.pay_courier(claim))
+        self.assertEqual(LedgerEntry.objects.count(), entries_before)
 
     def test_warehouse_worker_gets_10_per_package_from_the_platform(self):
         order, [so] = self.order_with_stores(1)
@@ -400,6 +402,21 @@ class SettleOrderTests(DeliveryTestCase):
         self.assertEqual(claim.wage_earned, D("9.00"))
         entry = LedgerEntry.objects.get(account__user=helper)
         self.assertEqual((entry.kind, entry.store_id), ("commission", so.store_id))
+
+    def test_owner_gets_no_staff_commission_on_top_of_profit_share(self):
+        order, [so] = self.order_with_stores(1)
+        owner = make_user("owner")
+        membership = member(owner, so.store, "owner", "percentage", D("100.00"))
+        claim = OrderClaim.objects.create(
+            store_order=so, membership=membership, claimant=owner,
+            status="finished", deadline=timezone.now() + timedelta(hours=1),
+        )
+        self.deliver_everything(order, [so])
+        self.assertEqual(services.wallet_balance(owner), D("0.00"))
+        self.assertEqual(Account.objects.get(store=so.store).balance, D("90.00"))
+        claim.refresh_from_db()
+        self.assertIsNone(claim.wage_earned)
+        self.assertFalse(LedgerEntry.objects.filter(account__user=owner).exists())
 
     def test_salaried_staff_get_no_per_order_commission(self):
         order, [so] = self.order_with_stores(1)
@@ -743,12 +760,18 @@ class PayrollTests(TestCase):
         self.assertEqual(done, 1)
         self.assertFalse(PayrollRun.objects.filter(store=self.store).exists())
 
-    def test_run_payroll_now_pays_the_current_month_early(self):
+    def test_run_payroll_now_distributes_nothing_for_an_unfinished_month(self):
         self.staff()
         fund(self.treasury, "200.00")
-        self.assertEqual(services.run_payroll_now(), 1)
+        self.assertEqual(services.run_payroll_now(), 0)
+        self.assertFalse(PayrollRun.objects.exists())
+        self.assertEqual(self.bal(self.owner_a), D("0.00"))
+        self.assertEqual(self.bal(self.helper), D("0.00"))
+        # Once the month is over it is paid exactly once.
+        next_month = aware(services.next_month(timezone.now().date().replace(day=1)) + timedelta(days=2))
+        self.assertEqual(services.run_payroll_now(now=next_month), 1)
         self.assertEqual(self.bal(self.owner_a), D("90.00"))
-        self.assertEqual(services.run_payroll_now(), 0)  # already paid
+        self.assertEqual(services.run_payroll_now(now=next_month), 0)
 
     def test_management_command(self):
         self.staff()
@@ -756,7 +779,9 @@ class PayrollTests(TestCase):
         call_command("run_payroll", stdout=StringIO())
         self.assertEqual(PayrollRun.objects.count(), 0)  # nothing finished yet
         call_command("run_payroll", "--current", stdout=StringIO())
-        self.assertEqual(PayrollRun.objects.count(), 1)
+        self.assertEqual(PayrollRun.objects.count(), 0)  # current month is unfinished
+        next_month = aware(services.next_month(timezone.now().date().replace(day=1)) + timedelta(days=2))
+        self.assertEqual(services.close_due_payrolls(now=next_month), 1)
         self.assertEqual(self.bal(self.owner_b), D("60.00"))
 
 
@@ -844,7 +869,7 @@ class WalletViewTests(TestCase):
         self.client.force_login(root)
         self.assertContains(self.client.get(self.url), reverse("payments:platform"))
 
-    def test_opening_the_wallet_pays_a_finished_months_payroll(self):
+    def test_opening_the_wallet_does_not_pay_payroll(self):
         store = make_store()
         member(self.user, store, "owner", "percentage", D("100.00"))
         fund(services.store_account(store), "100.00")
@@ -852,7 +877,10 @@ class WalletViewTests(TestCase):
         LedgerEntry.objects.update(created_at=timezone.now() - timedelta(days=45))
         self.client.force_login(self.user)
         response = self.client.get(self.url)
-        self.assertEqual(response.context["account"].balance, D("100.00"))
+        # The wallet page only reads: payroll belongs to the scheduled job.
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(PayrollRun.objects.count(), 0)
+        self.assertEqual(services.wallet_balance(self.user), D("0.00"))
 
 
 @override_settings(PASSWORD_HASHERS=FAST_HASHER)
@@ -941,18 +969,30 @@ class PlatformViewTests(TestCase):
         self.client.force_login(self.root)
         self.assertRedirects(self.client.get(run_url), self.url, fetch_redirect_response=False)
 
-    def test_run_payroll_button_pays_every_store(self):
+    def test_run_payroll_button_pays_every_finished_store_month(self):
         store = make_store()
         owner = make_user("the-owner")
         member(owner, store, "owner", "percentage", D("100.00"))
         fund(services.store_account(store), "70.00")
         self.client.force_login(self.root)
-        response = self.client.post(reverse("payments:run_payroll_now"))
-        self.assertRedirects(response, self.url, fetch_redirect_response=False)
-        self.assertEqual(services.wallet_balance(owner), D("70.00"))
-        # clicking again has nothing left to do
-        self.client.post(reverse("payments:run_payroll_now"))
+        next_month = aware(services.next_month(timezone.now().date().replace(day=1)) + timedelta(days=2))
+        with patch("payments.services.timezone.now", return_value=next_month):
+            response = self.client.post(reverse("payments:run_payroll_now"))
+            self.assertRedirects(response, self.url, fetch_redirect_response=False)
+            self.assertEqual(services.wallet_balance(owner), D("70.00"))
+            # clicking again has nothing left to do
+            self.client.post(reverse("payments:run_payroll_now"))
         self.assertEqual(PayrollRun.objects.count(), 1)
+
+    def test_run_payroll_button_does_not_pay_an_unfinished_month(self):
+        store = make_store()
+        owner = make_user("the-owner")
+        member(owner, store, "owner", "percentage", D("100.00"))
+        fund(services.store_account(store), "70.00")
+        self.client.force_login(self.root)
+        self.client.post(reverse("payments:run_payroll_now"))
+        self.assertEqual(services.wallet_balance(owner), D("0.00"))
+        self.assertFalse(PayrollRun.objects.exists())
 
     def test_admin_pages_render_and_are_read_only(self):
         wallet = services.user_account(make_user("w"))
@@ -1049,7 +1089,11 @@ class CheckoutFeeTests(TestCase):
 
     def place(self):
         self.client.post(
-            reverse("place_order"), {"shipping_address": "1 Nile St, Cairo", "payment_type": "cash"}
+            reverse("place_order"), {
+                "shipping_address": "1 Nile St, Cairo",
+                "customer_phone": "01012345678",
+                "payment_type": "cash",
+            }
         )
         return Order.objects.get()
 
@@ -1112,7 +1156,11 @@ class CheckoutFeeTests(TestCase):
 
     def test_the_courier_will_be_asked_for_exactly_what_checkout_showed(self):
         self.add(make_store())
-        self.client.post(reverse("place_order"), {"shipping_address": "1 Nile St, Cairo", "payment_type": "cash"})
+        self.client.post(reverse("place_order"), {
+            "shipping_address": "1 Nile St, Cairo",
+            "customer_phone": "01012345678",
+            "payment_type": "cash",
+        })
         order = Order.objects.get()
         from delivery import services as delivery_services
 

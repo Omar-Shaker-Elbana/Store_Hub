@@ -25,14 +25,20 @@ class Command(BaseCommand):
             mission, error = services.create_pickup_mission(store_order)
             if error:
                 self.stderr.write(f"StoreOrder #{store_order.pk}: {error}")
+                if "warehouse" in error.lower():
+                    services.alert_staff_no_warehouse()
             elif not existed:
                 pickups += 1
         for order in Order.objects.filter(store_orders__status="At Warehouse").distinct():
             task, error = services.advance_order_if_ready(order)
             if error:
                 self.stderr.write(f"Order #{order.pk}: {error}")
+                if "warehouse" in error.lower():
+                    services.alert_staff_no_warehouse()
             elif task:
                 tasks += 1
+        if pickups or tasks:
+            services.clear_staff_no_warehouse_alert()
         self.stdout.write(
             self.style.SUCCESS(
                 f"Created {pickups} pickup mission(s) and {tasks} packing task(s)."

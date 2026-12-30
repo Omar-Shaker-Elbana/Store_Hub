@@ -1,13 +1,13 @@
 from functools import wraps
 
 from django.contrib import messages
+from django.contrib.auth import get_user_model
 from django.contrib.auth.decorators import login_required
 from django.core.exceptions import PermissionDenied
 from django.core.paginator import Paginator
 from django.shortcuts import redirect, render
 from django.utils import timezone
 
-from merchant_interface.models import Store
 from returns.models import ReturnRequest
 
 from . import services
@@ -36,10 +36,11 @@ def _profile_flag(user, flag):
 @login_required
 def wallet(request):
     """Every member's wallet: available balance, what they have earned and
-    withdrawn, a withdraw form, and the full money history."""
-    my_stores = Store.objects.filter(membership__user=request.user)
-    services.close_due_payrolls(stores=my_stores)
+    withdrawn, a withdraw form, and the full money history.
 
+    Read-only with respect to payroll (30): salaries/profit shares are paid by
+    the scheduled `run_payroll` job, never as a side effect of a GET request.
+    """
     account = services.user_account(request.user)
     totals = services.wallet_totals(account)
     entries = account.entries.select_related("order", "store")
@@ -51,6 +52,9 @@ def wallet(request):
         "page_obj": page,
         "is_courier": _profile_flag(request.user, "is_delivery_person"),
         "is_warehouse": _profile_flag(request.user, "is_warehouse_staff"),
+        "cash": services.courier_cash(request.user),
+        "available_to_withdraw": services.available_to_withdraw(request.user),
+        "cash_limit": services.courier_cash_limit(),
     }
     return render(request, "payments/wallet.html", context)
 
@@ -71,8 +75,10 @@ def withdraw(request):
 @superuser_required
 def platform(request):
     """The website's own account: the commission it earns, the delivery
-    fees, what it pays couriers and warehouse workers, and its balance."""
-    services.close_due_payrolls()
+    fees, what it pays couriers and warehouse workers, and its balance.
+
+    Read-only (30): payroll is run by the scheduled `run_payroll` job.
+    """
     summary = services.platform_summary()
     month_start = summary["month_start"]
     context = {
@@ -88,6 +94,35 @@ def platform(request):
         ).count(),
     }
     return render(request, "payments/platform.html", context)
+
+
+@superuser_required
+def courier_cash(request):
+    """Platform page: how much shopper cash each courier holds, and remittances."""
+    if request.method == "POST":
+        try:
+            courier = get_user_model().objects.get(pk=request.POST.get("courier_id"))
+            remittance = services.record_remittance(
+                courier,
+                request.POST.get("amount", ""),
+                note=request.POST.get("note", ""),
+                recorded_by=request.user,
+            )
+        except (get_user_model().DoesNotExist, ValueError, TypeError):
+            messages.error(request, "Choose a courier to record a remittance for.")
+        except services.WalletError as error:
+            messages.error(request, str(error))
+        else:
+            messages.success(
+                request,
+                f"Recorded ${remittance.amount:.2f} remitted by {remittance.courier}.",
+            )
+        return redirect("payments:courier_cash")
+    context = services.courier_cash_summary()
+    context["pending_appeals"] = ReturnRequest.objects.filter(
+        appealed_at__isnull=False, appeal_outcome=""
+    ).count()
+    return render(request, "payments/courier_cash.html", context)
 
 
 @superuser_required

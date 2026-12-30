@@ -239,6 +239,7 @@
     <img src="{% static 'landing/imgs/logo.png' %}" alt="StoreHub logo">
   </a>
   <div class="nav-links">
+    <a href="{% url 'notifications' %}">Notifications{% if unread_notification_count %} <span style="background:var(--danger,#ef4444);color:#fff;font-size:11px;font-weight:700;border-radius:999px;padding:2px 7px;line-height:1.4">{{ unread_notification_count }}</span>{% endif %}</a>
     <a href="{% url 'home' %}">Home</a>
     <a href="{% url 'all_my_stores' %}">My Stores</a>
     <a href="{% url 'profile' %}">Profile</a>
@@ -393,10 +394,10 @@
           </div>
 
           {% if can_act %}
-            {% if claim.membership.wage_type == "percentage" %}
+            {% if claim.wage_type_at_claim|default:claim.membership.wage_type == "percentage" %}
               <div class="wage-hint">
                 <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 1v22M17 5H9.5a3.5 3.5 0 0 0 0 7h5a3.5 3.5 0 0 1 0 7H6"/></svg>
-                <span>You earn {{ claim.membership.wage|default:"0"|floatformat:0 }}% of this order's sales (after the {{ claim.store_order.commission_percent }}% platform commission) once it is delivered and paid.</span>
+                <span>You earn {{ claim.wage_at_claim|default:claim.membership.wage|default:"0"|floatformat:0 }}% of this order's sales (after the {{ claim.store_order.commission_percent }}% platform commission) once it is delivered and paid. If any of these items are refunded, the commission on the refunded share is reversed from your wallet.</span>
               </div>
             {% endif %}
 

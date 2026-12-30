@@ -13,8 +13,10 @@ from .models import OrderClaim
 # pool.
 CLAIMABLE_STORE_ORDER_STATUSES = ("Pending", "Processing")
 
-# Only these Membership roles work the in-store fulfillment queue.
-STAFF_ROLES = ("helper", "manager")
+# Membership roles allowed to work the in-store fulfillment queue. Owners are
+# included so a new, one-person store can prepare its own orders; owner pay is
+# their profit share (payroll), never a per-order staff commission.
+STAFF_ROLES = ("owner", "helper", "manager")
 
 
 def release_expired_claims(store=None):
@@ -38,11 +40,11 @@ def get_active_claim(store_order):
 
 def eligible_membership(user, store):
     """Return the user's Membership at `store` if they're allowed to work
-    the in-store fulfillment queue there (helper or manager), else None."""
+    the in-store fulfillment queue there (owner, helper or manager), else None."""
     if not user.is_authenticated:
         return None
     return Membership.objects.filter(
-        user=user, store=store, role__in=STAFF_ROLES
+        user=user, store=store, role__in=STAFF_ROLES, is_active=True
     ).first()
 
 
@@ -75,6 +77,9 @@ def claim_store_order(*, store_order_id, store, user):
     claim = OrderClaim.objects.create(
         store_order=store_order,
         membership=membership,
+        role_at_claim=membership.role,
+        wage_type_at_claim=membership.wage_type,
+        wage_at_claim=membership.wage,
         claimant=user,
         deadline=timezone.now() + timezone.timedelta(hours=24),
     )

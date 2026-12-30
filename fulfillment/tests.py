@@ -310,10 +310,10 @@ class EligibleMembershipServiceTests(TestCase):
         user = make_user("nobody")
         self.assertIsNone(services.eligible_membership(user, self.store))
 
-    def test_returns_none_for_owner_role(self):
+    def test_returns_membership_for_owner_role(self):
         owner = make_user("owner1")
-        make_membership(owner, self.store, role="owner")
-        self.assertIsNone(services.eligible_membership(owner, self.store))
+        membership = make_membership(owner, self.store, role="owner")
+        self.assertEqual(services.eligible_membership(owner, self.store), membership)
 
     def test_returns_membership_for_helper(self):
         helper = make_user("helper1")
@@ -595,14 +595,15 @@ class WorkPoolViewTests(TestCase):
         messages = list(get_messages(response.wsgi_request))
         self.assertTrue(any("permission" in str(m) for m in messages))
 
-    def test_redirects_pure_owner_since_owners_cannot_work_orders(self):
+    def test_owner_can_open_work_pool(self):
         owner = make_user("owner1")
         make_membership(owner, self.store, role="owner")
         self.client.force_login(owner)
         response = self.client.get(
-            reverse("fulfillment:work_pool", args=[self.store.id]), follow=True
+            reverse("fulfillment:work_pool", args=[self.store.id])
         )
-        self.assertRedirects(response, reverse("create_store"))
+        self.assertEqual(response.status_code, 200)
+        self.assertIn(self.claimable_order, response.context["available_orders"])
 
     def test_eligible_helper_sees_available_orders(self):
         self.client.force_login(self.helper)
@@ -886,3 +887,71 @@ class StoreOverviewViewTests(TestCase):
         self.client.get(reverse("fulfillment:store_overview", args=[self.store.id]))
         stale_claim.refresh_from_db()
         self.assertEqual(stale_claim.status, "expired")
+
+
+class OwnerOnePersonStoreTests(TestCase):
+    """An owner-only store can take an order from Pending to Shipped and
+    release a claim without needing helpers or managers."""
+
+    def setUp(self):
+        from delivery.models import StorePickupLocation
+        from warehouse.models import Warehouse
+
+        self.owner = make_user("solo_owner")
+        self.store = make_store(name="Solo Shop", niche=make_niche())
+        make_membership(self.owner, self.store, role="owner")
+        Warehouse.objects.create(
+            name="Central Warehouse",
+            address="12 Industrial Zone Rd, Cairo",
+            is_default=True,
+            is_active=True,
+        )
+        StorePickupLocation.objects.create(
+            store=self.store, address="1 Market St, Cairo", phone="+20 100 123 4567"
+        )
+        self.customer = make_user("solo_customer")
+        self.order = make_order(user=self.customer)
+        self.store_order = make_store_order(self.order, self.store, status="Pending")
+        make_order_item(self.store_order, quantity=2)
+        self.client.force_login(self.owner)
+
+    def test_owner_can_claim_finish_and_create_pickup_mission(self):
+        from delivery.models import DeliveryMission
+
+        response = self.client.post(
+            reverse("fulfillment:claim_order", args=[self.store.id, self.store_order.id])
+        )
+        claim = OrderClaim.objects.get(store_order=self.store_order)
+        self.assertRedirects(
+            response, reverse("fulfillment:claim_detail", args=[claim.id])
+        )
+        self.assertEqual(claim.claimant, self.owner)
+        self.assertEqual(claim.membership.role, "owner")
+        self.store_order.refresh_from_db()
+        self.assertEqual(self.store_order.status, "Processing")
+
+        response = self.client.post(reverse("fulfillment:finish_claim", args=[claim.id]))
+        self.assertRedirects(
+            response, reverse("fulfillment:claim_detail", args=[claim.id])
+        )
+        claim.refresh_from_db()
+        self.store_order.refresh_from_db()
+        self.assertEqual(claim.status, "finished")
+        self.assertEqual(claim.items_processed, 2)
+        self.assertEqual(self.store_order.status, "Shipped")
+
+        mission = DeliveryMission.objects.get(store_order=self.store_order, kind="pickup")
+        self.assertEqual(mission.pickup_address, "1 Market St, Cairo")
+        self.assertIn("+20 100 123 4567", mission.pickup_contact)
+
+    def test_owner_can_release_claim_back_to_pool(self):
+        claim, error = services.claim_store_order(
+            store_order_id=self.store_order.id, store=self.store, user=self.owner
+        )
+        self.assertIsNone(error)
+        response = self.client.post(reverse("fulfillment:release_claim", args=[claim.id]))
+        self.assertRedirects(
+            response, reverse("fulfillment:work_pool", args=[self.store.id])
+        )
+        claim.refresh_from_db()
+        self.assertEqual(claim.status, "released")

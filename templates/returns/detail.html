@@ -15,6 +15,9 @@
     {% if ret.refund_amount is not None %}<p>Refunded to wallet: <strong>${{ ret.refund_amount|floatformat:2 }}</strong></p>{% endif %}
     {% if ret.fee_deducted %}<p class="muted">${{ ret.fee_deducted|floatformat:2 }} was taken off for the return trip.</p>{% endif %}
     <p class="muted">Reason: {{ ret.get_reason_code_display }}{% if ret.reason %}. {{ ret.reason }}{% endif %}</p>
+    {% if ret.received_product_name or ret.received_quantity %}
+      <p class="muted">Received back: {{ ret.received_product_name|default:"not recorded" }}{% if ret.received_quantity %} &times; {{ ret.received_quantity }}{% endif %}. {% if ret.received_product_id %}Its stock was adjusted; the ordered product was not restocked.{% endif %}</p>
+    {% endif %}
     {% if ret.decision_note %}<p>Note from the store: {{ ret.decision_note }}</p>{% endif %}
     {% if ret.appeal_note %}<p>{% if is_customer %}Your appeal{% else %}Customer's appeal{% endif %}: {{ ret.appeal_note }}</p>{% endif %}
     {% if ret.appeal_pending %}<p><strong>StoreHub is reviewing the appeal.</strong></p>{% endif %}

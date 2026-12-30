@@ -1,0 +1,83 @@
+{% extends "payments/_base.html" %}
+{% block title %}Delivery risk &amp; disputes{% endblock %}
+
+{% block nav %}
+  <a href="{% url 'payments:platform' %}">Platform</a>
+  <a href="{% url 'payments:courier_cash' %}">Courier Cash</a>
+  <a href="{% url 'returns:appeals' %}">Appeals</a>
+  <a href="{% url 'delivery:failure_rates' %}" class="active">Delivery Risks</a>
+  <a href="{% url 'delivery:overdue_claims' %}">Overdue Parcels</a>
+  <a href="{% url 'delivery:blocked_orders' %}">Blocked Orders</a>
+  <a href="{% url 'admin:index' %}">Admin</a>
+{% endblock %}
+
+{% block content %}
+  <div class="page-head">
+    <h1>Courier failure rates &amp; disputes</h1>
+    <p class="head-sub">Couriers with {{ min_missions }} or more attempted dropoffs and a {{ threshold_percent }}%+ failure rate in the last 30 days are flagged for review. Disputed refusals don't count against a customer until you decide.</p>
+  </div>
+
+  <div class="card">
+    <h3>Pending failed-delivery disputes</h3>
+    <p class="sub">Customer disputes are excluded from cash-on-delivery refusal counts until decided.</p>
+    {% if disputes %}
+      <div class="table-scroll">
+        <table>
+          <thead>
+            <tr><th>Order</th><th>Customer</th><th>Courier</th><th>Reason / proof</th><th>Customer's explanation</th><th>Decision</th></tr>
+          </thead>
+          <tbody>
+            {% for failure in disputes %}
+              <tr>
+                <td>#{{ failure.order_id }}</td>
+                <td>{{ failure.customer }}</td>
+                <td>{{ failure.courier|default:"—" }}</td>
+                <td>{{ failure.get_reason_display }}<br><span class="muted">{{ failure.get_evidence_display }}</span></td>
+                <td>{{ failure.dispute_note }}</td>
+                <td>
+                  <form method="POST" action="{% url 'delivery:decide_failure_dispute' failure.pk %}">
+                    {% csrf_token %}
+                    <input type="text" name="response" maxlength="500" placeholder="Explain your decision" required style="width:180px;padding:6px;margin-bottom:6px">
+                    <div>
+                      <button type="submit" name="ruling" value="upheld" class="btn btn-ghost">Uphold</button>
+                      <button type="submit" name="ruling" value="overturned" class="btn">Overturn</button>
+                    </div>
+                  </form>
+                </td>
+              </tr>
+            {% endfor %}
+          </tbody>
+        </table>
+      </div>
+    {% else %}
+      <p class="empty-row">No disputes waiting for a decision.</p>
+    {% endif %}
+  </div>
+
+  <div class="card">
+    <h3>All couriers (last 30 days)</h3>
+    <p class="sub">Unusual failure rates are highlighted in red. Contact-attempt and customer-confirmation proof is audited in the admin failure log.</p>
+    <div class="table-scroll">
+      <table>
+        <thead>
+          <tr><th>Courier</th><th>Attempted dropoffs</th><th>Failures</th><th>Refused</th><th>Disputed</th><th>Failure rate</th><th>Status</th></tr>
+        </thead>
+        <tbody>
+          {% for row in rows %}
+            <tr>
+              <td>{{ row.courier }}</td>
+              <td>{{ row.attempted }}</td>
+              <td>{{ row.failed }}</td>
+              <td>{{ row.refused }}</td>
+              <td>{{ row.disputed }}</td>
+              <td>{{ row.percent }}%</td>
+              <td>{% if row.unusual %}<span class="pill" style="background:var(--danger-light);color:var(--danger)">Unusual failure rate</span>{% else %}<span class="pill">Normal</span>{% endif %}</td>
+            </tr>
+          {% empty %}
+            <tr><td colspan="7" class="empty-row">No couriers yet.</td></tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+  </div>
+{% endblock %}

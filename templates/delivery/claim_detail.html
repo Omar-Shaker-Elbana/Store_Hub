@@ -206,6 +206,7 @@
 <nav>
   <a href="{% url 'home' %}" class="brand"><img src="{% static 'landing/imgs/logo.png' %}" alt="StoreHub logo"></a>
   <div class="nav-links">
+    <a href="{% url 'notifications' %}">Notifications{% if unread_notification_count %} <span style="background:var(--danger,#ef4444);color:#fff;font-size:11px;font-weight:700;border-radius:999px;padding:2px 7px;line-height:1.4">{{ unread_notification_count }}</span>{% endif %}</a>
     <a href="{% url 'delivery:work_pool' %}">
       <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="2" y="7" width="20" height="14" rx="2"/><path d="M16 21V5a2 2 0 0 0-2-2h-4a2 2 0 0 0-2 2v16"/></svg>
       Work Pool
@@ -297,11 +298,25 @@
         {% if needs_cash %}
           <div class="cod-hint">Collect <strong>${{ mission.cod_amount|floatformat:2 }}</strong> cash from the {% if mission.kind == "return_pickup" %}customer when you pick the item up{% else %}shopper on delivery{% endif %}.</div>
         {% endif %}
+        {% if customer_phone %}
+          <div class="info-row" style="margin-top:14px">
+            <div class="info-icon">
+              <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M22 16.92v3a2 2 0 0 1-2.18 2 19.79 19.79 0 0 1-8.63-3.07 19.5 19.5 0 0 1-6-6A19.79 19.79 0 0 1 2.12 4.18 2 2 0 0 1 4.11 2h3a2 2 0 0 1 2 1.72c.13.96.36 1.9.7 2.81a2 2 0 0 1-.45 2.11L8.09 9.91a16 16 0 0 0 6 6l1.27-1.27a2 2 0 0 1 2.11-.45c.91.34 1.85.57 2.81.7A2 2 0 0 1 22 16.92z"/></svg>
+            </div>
+            <div>
+              <div class="info-label">Customer phone (visible only to you, the assigned courier)</div>
+              <div class="info-value"><a href="tel:{{ customer_phone }}">{{ customer_phone }}</a></div>
+            </div>
+          </div>
+        {% endif %}
+        {% if mission.parcel_location %}
+          <div class="cod-hint" style="margin-top:14px">Staff-confirmed parcel location: <strong>{{ mission.parcel_location }}</strong></div>
+        {% endif %}
       </div>
     </div>
 
     <div class="sidebar">
-      <div class="card" data-deadline="{% if claim.is_active %}{{ claim.deadline|date:'c' }}{% endif %}">
+      <div class="card" data-deadline="{% if claim.is_active %}{{ claim.deadline|date:'c' }}{% endif %}"{% if claim.status == 'picked_up' %} data-held-goods="true"{% endif %}>
 
         {% if claim.is_active %}
           <div class="timer-block">
@@ -312,10 +327,10 @@
             <div class="timer-value" data-timer-text>--</div>
             <div class="timer-track"><div class="timer-fill" data-timer-fill></div></div>
           </div>
-          {% if mission.is_return and claim.status == "picked_up" %}
-            <p class="cod-hint">You're holding a return, so this mission stays yours until you hand it over.</p>
-          {% elif mission.kind == "failed_return" and claim.status == "picked_up" %}
-            <p class="cod-hint">Take this parcel back to the store and ask them for the handover code. The mission stays yours until then.</p>
+          {% if claim.status == "picked_up" and claim.is_expired %}
+            <p class="cod-hint">This picked-up mission is overdue. It will NOT reopen automatically — you and StoreHub staff have been flagged, and staff will confirm where the parcel is before reassigning it.</p>
+          {% elif claim.status == "picked_up" %}
+            <p class="cod-hint">You're holding the goods, so this mission stays yours even past its deadline until you hand it over or staff reassign it.</p>
           {% endif %}
         {% endif %}
 
@@ -335,6 +350,7 @@
             <div class="field">
               <label for="code">Confirmation code from the receiver</label>
               <input type="text" id="code" name="code" maxlength="6" inputmode="numeric" autocomplete="off" placeholder="000000" required>
+              <p class="subtext" style="margin-top:8px">Ask the receiver for the 6-digit handover code.</p>
             </div>
             {% if needs_cash %}
               <label class="checkbox-row">
@@ -344,6 +360,29 @@
             <button type="submit" class="btn-primary">Confirm Handover</button>
           </form>
           {% if mission.kind == "dropoff" %}
+            <form method="POST" action="{% url 'delivery:log_contact_attempt' claim.id %}">
+              {% csrf_token %}
+              <h3 style="font-size:14px;margin:16px 0 6px">Log contact attempt</h3>
+              <div class="field">
+                <label for="method">How did you try to reach the customer?</label>
+                <select id="method" name="method" required style="width:100%;padding:10px">
+                  <option value="">Choose a method</option>
+                  <option value="call">Phone call</option>
+                  <option value="sms">Text message</option>
+                  <option value="in_person">At the door</option>
+                </select>
+              </div>
+              <div class="field">
+                <label for="attempt_note">Note (optional)</label>
+                <input type="text" id="attempt_note" name="note" maxlength="255">
+              </div>
+              <button type="submit" class="btn-ghost">Log Attempt</button>
+            </form>
+            <p class="subtext" style="margin:12px 0 4px">
+              {{ contact_attempts|length }} contact attempt{{ contact_attempts|length|pluralize }} logged
+              ({{ contact_attempts_needed }} needed for proof)
+              {% if customer_confirmed %}&middot; Customer confirmed the failure{% endif %}
+            </p>
             <form method="POST" action="{% url 'delivery:fail_claim' claim.id %}" onsubmit="return confirm('Report this delivery as failed? You will have to take the items back to the store.');">
               {% csrf_token %}
               <div class="field">
@@ -355,10 +394,42 @@
                 </select>
               </div>
               <div class="field">
+                <label for="evidence">Proof of failed delivery</label>
+                <select id="evidence" name="evidence" required style="width:100%;padding:10px">
+                  <option value="">Choose your proof</option>
+                  <option value="time">At least {{ min_proof_minutes }} minutes since pickup</option>
+                  <option value="contact_attempts">{{ contact_attempts_needed }} logged contact attempts</option>
+                  <option value="customer_confirmation">Customer confirmed on tracking page</option>
+                </select>
+              </div>
+              <div class="field">
                 <label for="note">Note (optional)</label>
                 <input type="text" id="note" name="note" maxlength="255">
               </div>
               <button type="submit" class="btn-danger">Report Failed Delivery</button>
+            </form>
+          {% elif mission.kind == "return_pickup" or mission.kind == "return_dropoff" %}
+            <form method="POST" action="{% url 'delivery:fail_claim' claim.id %}" onsubmit="return confirm('Report this return as failed?');">
+              {% csrf_token %}
+              <div class="field">
+                <label for="reason">Why did this return fail?</label>
+                <select id="reason" name="reason" required style="width:100%;padding:10px">
+                  <option value="">Choose a reason</option>
+                  {% for value, label in return_failure_reasons %}
+                    <option value="{{ value }}">{{ label }}</option>
+                  {% endfor %}
+                </select>
+              </div>
+              <div class="field">
+                <label for="note">Note (optional)</label>
+                <input type="text" id="note" name="note" maxlength="255">
+              </div>
+              {% if mission.kind == "return_pickup" %}
+                <p class="subtext">A failed pickup is rescheduled up to {{ max_return_reschedules }} times, then the return is cancelled.</p>
+              {% else %}
+                <p class="subtext">The item goes back to the store, which owns it, and the customer is not charged the re-delivery fee.</p>
+              {% endif %}
+              <button type="submit" class="btn-danger">Report Return Failure</button>
             </form>
           {% endif %}
 
@@ -372,7 +443,7 @@
           <div class="outcome-figures">
             <div class="outcome-figure"><span>Fee earned</span><span class="value">${{ claim.fee_earned|floatformat:2 }}</span></div>
           </div>
-          <div class="outcome-note plain">Delivery failed. The trip back to the store is in your active claims.</div>
+          <div class="outcome-note plain">Mission failed. If you are carrying the parcel, the trip back to the store is in your active claims.</div>
 
         {% elif claim.status == "expired" %}
           <div class="outcome-note plain">This claim's 24-hour window ran out and it returned to the pool.</div>
@@ -404,7 +475,11 @@ document.addEventListener('DOMContentLoaded', function () {
 
     var remaining = new Date(card.dataset.deadline).getTime() - Date.now();
     if (remaining <= 0) {
-      textEl.textContent = 'Expired \u2014 refresh the page';
+      if (card.dataset.heldGoods === 'true') {
+        textEl.textContent = 'Overdue \u2014 flagged to staff';
+      } else {
+        textEl.textContent = 'Expired \u2014 refresh the page';
+      }
       textEl.classList.add('urgent');
       fillEl.style.width = '0%';
       card.classList.remove('urgent-card');

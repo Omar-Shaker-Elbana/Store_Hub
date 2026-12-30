@@ -1,9 +1,16 @@
 from django.urls import path
 
+from orders import views as order_views
+
 from . import views
 
 urlpatterns = [
     path("store/<int:store_id>/", views.show_store, name="show_store"),
+    path(
+        "store/<int:store_id>/orders/",
+        order_views.manage_store_orders,
+        name="manage_store_orders",
+    ),
     path("create_store/", views.create_store, name="create_store"),
     path(
         "store/<int:store_id>/invitations/",
@@ -24,6 +31,11 @@ urlpatterns = [
     ),
     path("my_job_invitations/", views.my_job_invitations, name="my_job_invitations"),
     path(
+        "invitations/accept/<uuid:token>/",
+        views.accept_invitation,
+        name="accept_invitation",
+    ),
+    path(
         "my_promotion_history/", views.my_promotion_history, name="my_promotion_history"
     ),
     path(
@@ -37,17 +49,4 @@ urlpatterns = [
         name="manage_store_inventory",
     ),
     path("become-merchant/", views.become_merchant, name="become_merchant"),
-    # path("store/<int:store_id>/members/", views.store_members, name="store_members"),
-    # was views.my_store / "my_store" — function is actually store_analytics
-    # path(
-    #     "my_store/<int:store_id>/",
-    #     views.store_analytics,
-    #     name="store_analytics",
-    # ),
-    # was views.my_analytics / "my_analytics" — function is actually user_analytics
-    # path(
-    #     "my_store/<int:store_id>/analytics/",
-    #     views.user_analytics,
-    #     name="user_analytics",
-    # ),
 ]

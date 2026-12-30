@@ -4,7 +4,10 @@
 {% block nav %}
   <a href="{% url 'payments:wallet' %}">My Wallet</a>
   <a href="{% url 'payments:platform' %}" class="active">Platform</a>
+  <a href="{% url 'payments:courier_cash' %}">Courier Cash</a>
   <a href="{% url 'returns:appeals' %}">Appeals{% if pending_appeals %} ({{ pending_appeals }}){% endif %}</a>
+  <a href="{% url 'delivery:failure_rates' %}">Delivery Risks</a>
+  <a href="{% url 'delivery:overdue_claims' %}">Overdue Parcels</a>
   <a href="{% url 'admin:index' %}">Admin</a>
 {% endblock %}
 
@@ -39,6 +42,7 @@
     <div class="stat"><div class="s-label">Lost to failed deliveries</div><div class="s-num bad">${{ summary.failed_month|floatformat:2 }}</div><div class="s-sub">This month &middot; ${{ summary.failed_total|floatformat:2 }} all time</div></div>
     <div class="stat"><div class="s-label">Owed by stores</div><div class="s-num">${{ summary.owed_by_stores|floatformat:2 }}</div><div class="s-sub">${{ summary.repaid_total|floatformat:2 }} repaid all time</div></div>
     <div class="stat"><div class="s-label">Orders settled</div><div class="s-num">{{ summary.orders_settled }}</div><div class="s-sub">All time</div></div>
+    <div class="stat"><div class="s-label">Cash owed by couriers</div><div class="s-num {% if summary.cash_outstanding > 0 %}bad{% endif %}">${{ summary.cash_outstanding|floatformat:2 }}</div><div class="s-sub">Collected ${{ summary.cash_collected|floatformat:2 }} &middot; Remitted ${{ summary.cash_remitted|floatformat:2 }}</div></div>
   </div>
 
   <div class="card">

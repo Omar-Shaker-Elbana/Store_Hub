@@ -1,3 +1,5 @@
+from decimal import Decimal
+
 from django.conf import settings
 from django.db import models
 
@@ -30,7 +32,7 @@ class Order(models.Model):
         ("Returned to Store", "Returned to Store"),
     )
 
-    user = models.ForeignKey(User, on_delete=models.CASCADE, null=True, blank=True)
+    user = models.ForeignKey(User, on_delete=models.PROTECT, null=True, blank=True)
     created_at = models.DateTimeField(auto_now_add=True, null=True, blank=True)
     processed_at = models.DateTimeField(null=True, blank=True)
     shipped_at = models.DateTimeField(null=True, blank=True)
@@ -39,19 +41,32 @@ class Order(models.Model):
     total_price = models.DecimalField(
         max_digits=10, decimal_places=2, null=True, blank=True
     )
-    # Agreed at checkout and never recalculated, so a later cancellation can't
-    # change what the shopper was promised.
+    # Flat per-order delivery price agreed at checkout. A partial cancellation
+    # leaves it unchanged; if every StoreOrder is cancelled, no delivery takes
+    # place and it is waived (see orders.services.DELIVERY_FEE_RULE).
     delivery_fee = models.DecimalField(
         max_digits=10, decimal_places=2, null=True, blank=True
     )
+    # Wallet balance applied at checkout (21). Cash on delivery is collected
+    # only for total_price - wallet_applied. Refunded if the order is fully
+    # cancelled; delivery_fee_refunded is set when the delivery-fee refund
+    # rule for full seller-fault returns applies.
+    wallet_applied = models.DecimalField(
+        max_digits=10, decimal_places=2, default=Decimal("0.00")
+    )
+    delivery_fee_refunded = models.DecimalField(
+        max_digits=10, decimal_places=2, default=Decimal("0.00")
+    )
     shipping_address = models.CharField(max_length=255, null=True, blank=True)
+    # Validated at checkout and snapshotted here so couriers can reach the
+    # customer during delivery. Only the courier holding the mission sees it.
+    customer_phone = models.CharField(max_length=20, blank=True, null=True)
     payment_type = models.CharField(
         max_length=4, choices=PAYMENT_CHOICES, null=True, blank=True
     )
     status = models.CharField(
         max_length=20, choices=STATUS_CHOICES, default="Pending", null=True, blank=True
     )
-    # card = models.ForeignKey("users.Card", on_delete=models.CASCADE, null=True, blank=True)
 
     class Meta:
         ordering = ["-created_at"]
@@ -104,6 +119,9 @@ class StoreOrder(models.Model):
     commission_rate = models.DecimalField(
         max_digits=5, decimal_places=4, default=default_commission_rate
     )
+    # Set once when a cancellation restores the ordered units, so repeated
+    # saves (or an admin edit of an already-cancelled slice) never restock twice.
+    stock_restored = models.BooleanField(default=False)
 
     class Meta:
         ordering = ["-order__created_at"]
@@ -132,10 +150,30 @@ class OrderItem(models.Model):
     product = models.ForeignKey(
         Product, on_delete=models.PROTECT, null=True, blank=True
     )
-    quantity = models.PositiveIntegerField(default=1, null=True, blank=True)
+    quantity = models.PositiveIntegerField(default=1)
     price_at_purchase = models.DecimalField(
         max_digits=10, decimal_places=2, null=True, blank=True
     )
+
+    class Meta:
+        constraints = [
+            models.CheckConstraint(
+                condition=models.Q(quantity__gte=1),
+                name="order_item_quantity_gte_1",
+            ),
+        ]
+
+    def clean(self):
+        super().clean()
+        if self.quantity is None or self.quantity < 1:
+            from django.core.exceptions import ValidationError
+
+            raise ValidationError({"quantity": "Quantity must be at least 1."})
+
+    def save(self, *args, **kwargs):
+        if self.quantity is None or self.quantity < 1:
+            raise ValueError("OrderItem.quantity must be at least 1")
+        super().save(*args, **kwargs)
 
     def __str__(self):
         return f"{self.quantity} x {self.product}"

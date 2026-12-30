@@ -5,15 +5,14 @@ from django.db.models import F
 from django.http import JsonResponse
 from django.shortcuts import redirect, render
 
-from payments.rates import (DELIVERY_FEE, FREE_DELIVERY_MINIMUM, delivery_fee)
-from payments.rates import (DELIVERY_FEE, FREE_DELIVERY_MINIMUM, delivery_fee)
+from payments.rates import DELIVERY_FEE, FREE_DELIVERY_MINIMUM, delivery_fee
 from products.models import Product
-from .search import search_catalog
 from shopper_interface.recommendations import (get_frequently_bought_together,
                                                get_home_feed_page)
 
 from . import forms
 from .models import (Cart, CartItem, RecentSearch, SearchTrend, Wishlist, WishlistItem)
+from .search import search_catalog
 
 
 def _log_search(user, query):
@@ -78,15 +77,38 @@ def home_feed_page(request):
     )
 
 
+UNAVAILABLE_PRODUCT_MESSAGE = (
+    "This product is no longer available (inactive or from a closed store)."
+)
+
+
+def _find_shopper_product(product_id):
+    """Return (product, error_json_response) for shopper add-to-cart/wishlist.
+
+    An unavailable product gets a clear refusal, distinct from a missing id
+    (24). Cached cards or stale links can still point at one.
+    """
+    product = Product.objects.select_related("store").filter(id=product_id).first()
+    if product is None:
+        return None, JsonResponse(
+            {"success": False, "error": "Product not found."}, status=404
+        )
+    if not product.is_active or not product.store.enabled:
+        return None, JsonResponse(
+            {"success": False, "error": UNAVAILABLE_PRODUCT_MESSAGE}, status=400
+        )
+    return product, None
+
+
 @login_required
 def quick_add_to_cart(request, product_id):
     """AJAX endpoint for the one-click cart button on product cards (home feed, search)."""
     if request.method != "POST":
         return JsonResponse({"success": False, "error": "Invalid request method."}, status=405)
 
-    product = Product.objects.filter(id=product_id).first()
-    if not product:
-        return JsonResponse({"success": False, "error": "Product not found."}, status=404)
+    product, error = _find_shopper_product(product_id)
+    if error:
+        return error
 
     cart, _ = Cart.objects.get_or_create(user=request.user)
     cart_item, created = CartItem.objects.get_or_create(cart=cart, product=product)
@@ -111,9 +133,9 @@ def quick_add_to_wishlist(request, product_id):
     if request.method != "POST":
         return JsonResponse({"success": False, "error": "Invalid request method."}, status=405)
 
-    product = Product.objects.filter(id=product_id).first()
-    if not product:
-        return JsonResponse({"success": False, "error": "Product not found."}, status=404)
+    product, error = _find_shopper_product(product_id)
+    if error:
+        return error
 
     wishlist, _ = Wishlist.objects.get_or_create(user=request.user)
     _, created = WishlistItem.objects.get_or_create(wishlist=wishlist, product=product)
@@ -130,7 +152,7 @@ def _recalc_cart_total(cart):
     honoring each item's discounted price where one applies."""
     items = CartItem.objects.filter(cart=cart).select_related("product")
     subtotal = sum(
-        (item.quantity or 0) * (item.product.discounted_price or item.product.selling_price or 0)
+        (item.quantity or 0) * (item.product.effective_price or 0)
         for item in items
         if item.product
     )
@@ -157,6 +179,10 @@ def update_cart_item(request, item_id):
         return JsonResponse({"success": False, "error": "Invalid quantity."}, status=400)
 
     product = cart_item.product
+    if product is not None and (not product.is_active or not product.store.enabled):
+        return JsonResponse(
+            {"success": False, "error": UNAVAILABLE_PRODUCT_MESSAGE}, status=400
+        )
     stock = product.current_stock if product and product.current_stock is not None else 0
 
     if quantity < 1:
@@ -171,7 +197,7 @@ def update_cart_item(request, item_id):
     cart_item.save(update_fields=["quantity"])
 
     cart_subtotal, item_count = _recalc_cart_total(cart_item.cart)
-    unit_price = product.discounted_price or product.selling_price or 0
+    unit_price = product.effective_price or 0
     line_subtotal = unit_price * quantity
 
     return JsonResponse({
@@ -211,27 +237,41 @@ def remove_cart_item(request, item_id):
 @login_required
 def Cart_view(request):
     current_cart, _ = Cart.objects.get_or_create(user=request.user)
-    items = CartItem.objects.filter(cart=current_cart).select_related("product", "product__store")
+    items = list(
+        CartItem.objects.filter(cart=current_cart).select_related("product", "product__store")
+    )
 
+    removed_any = False
     for item in items:
         current_product = item.product
-        if current_product is None:
-            messages.error(request, "An item in your cart is no longer available.")
+        stock = current_product.current_stock if current_product else None
+        unavailable = (
+            current_product is None
+            or not current_product.is_active
+            or not current_product.store.enabled
+        )
+        out_of_stock = stock is not None and stock <= 0
+        if unavailable or out_of_stock:
+            name = getattr(current_product, "name", "An item")
+            item.delete()
+            removed_any = True
+            if out_of_stock and not unavailable:
+                messages.error(request, f"{name} is out of stock and was removed from your cart.")
+            else:
+                messages.error(request, f"{name} is no longer available and was removed from your cart.")
             continue
-        if not current_product.is_active or not current_product.store.enabled:
-            messages.error(
-                request,
-                f"{current_product.name} is no longer available and won't be checked out.",
-            )
-            continue
-        stock = current_product.current_stock
-        if stock is not None and item.quantity is not None and item.quantity > stock:
+        if item.quantity is None or item.quantity < 1:
+            item.quantity = 1
+            item.save(update_fields=["quantity"])
+        if stock is not None and item.quantity > stock:
             item.quantity = stock
-            item.save()
-            messages.error(
-                request,
-                f"{current_product.name} has only {stock} in stock!",
-            )
+            item.save(update_fields=["quantity"])
+            messages.error(request, f"{current_product.name} has only {stock} in stock!")
+
+    if removed_any:
+        items = list(
+            CartItem.objects.filter(cart=current_cart).select_related("product", "product__store")
+        )
 
     if request.method == "POST":
         item_id = request.POST.get("item_id")
@@ -289,8 +329,24 @@ def Wishlist_view(request):
         messages.success(request, "Removed from wishlist!")
         return redirect("shopper_interface:wishlist")
 
-    items = WishlistItem.objects.filter(wishlist=wishlist)
-    return render(request, "shopper_interface/wishlist.html", {"items": items})
+    items = WishlistItem.objects.filter(wishlist=wishlist).select_related(
+        "product", "product__store"
+    )
+    kept = []
+    for item in items:
+        product = item.product
+        if (
+            product is None
+            or not product.is_active
+            or not product.store_id
+            or not product.store.enabled
+        ):
+            name = getattr(product, "name", "An item")
+            item.delete()
+            messages.error(request, f"{name} is no longer available and was removed from your wishlist.")
+            continue
+        kept.append(item)
+    return render(request, "shopper_interface/wishlist.html", {"items": kept})
 
 def search_view(request):
     query = request.GET.get("q", "").strip()

@@ -120,11 +120,29 @@ class WhoPaysTests(Base):
         self.assertEqual(self.stock(item), stock)
         self.assert_books_balance()
 
-    def test_wrong_item_is_restocked(self):
-        ret, item, _ = self.returned("wrong_item")
-        stock = self.stock(item)
-        self.verdict(ret)
-        self.assertEqual(self.stock(item), stock + 1)
+    def test_wrong_item_does_not_restock_ordered_product_but_restocks_received_item(self):
+        from delivery.tests import make_product
+
+        ret, item, so = self.returned("wrong_item")
+        ordered_stock, received = self.stock(item), make_product(so.store, name="Other Widget")
+        received_stock = received.current_stock
+        claim = self.claim_inspection(ret)
+        _, error = services.finish_inspection(
+            claim_id=claim.pk,
+            user=claim.claimant,
+            accepted=True,
+            note="Different item came back",
+            received_product_id=received.pk,
+            received_quantity=1,
+        )
+        self.assertIsNone(error)
+        ret.refresh_from_db()
+        self.assertEqual(ret.received_product_id, received.pk)
+        self.assertEqual(ret.received_quantity, 1)
+        self.assertEqual(self.stock(item), ordered_stock)
+        received.refresh_from_db()
+        self.assertEqual(received.current_stock, received_stock + 1)
+        self.assert_books_balance()
 
     def test_empty_treasury_turns_the_trip_into_debt(self):
         ret, _, so = self.returned("damaged")

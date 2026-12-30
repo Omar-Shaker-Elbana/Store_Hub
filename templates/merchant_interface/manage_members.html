@@ -256,6 +256,7 @@
     <img src="{% static 'landing/imgs/logo.png' %}" alt="StoreHub logo">
   </a>
   <div class="nav-links">
+    <a href="{% url 'notifications' %}">Notifications{% if unread_notification_count %} <span style="background:var(--danger,#ef4444);color:#fff;font-size:11px;font-weight:700;border-radius:999px;padding:2px 7px;line-height:1.4">{{ unread_notification_count }}</span>{% endif %}</a>
     <a href="{% url 'home' %}">Home</a>
     <a href="{% url 'all_my_stores' %}">My Stores</a>
     <a href="{% url 'profile' %}">Profile</a>
@@ -309,6 +310,10 @@
           {% if user_membership.role == "owner" %}
           <div class="field-help" style="margin-bottom:14px;">
             You currently own <strong>{{ user_membership.wage|default:"0" }}%</strong> of this store's profit share.
+          </div>
+          {% else %}
+          <div class="field-help" style="margin-bottom:14px;">
+            Manager invitations and pay terms need an owner's approval. Salary limit: <strong>${{ store.max_staff_salary|floatformat:2 }}</strong>; commission limit: <strong>{{ store.max_staff_commission|floatformat:"-2" }}%</strong>.
           </div>
           {% endif %}
 
@@ -424,6 +429,51 @@
 
     <div class="sidebar">
 
+      {% if user_membership.role == "owner" and pending_owner_invitations %}
+      <div class="card">
+        <h3>Manager invitations awaiting approval</h3>
+        <p class="subtext">These do not reach the invitee until you approve them.</p>
+        {% for invitation in pending_owner_invitations %}
+          <div class="invite-item">
+            <div class="invite-item-info">
+              <span class="invite-email">{{ invitation.invitee_email }}</span>
+              <div class="invite-sub">
+                <span class="role-badge {{ invitation.role }}">{{ invitation.get_role_display }}</span>
+                <span>{{ invitation.wage_type }} {{ invitation.wage }} &middot; proposed by {{ invitation.inviter }}</span>
+              </div>
+            </div>
+            <form method="POST">
+              {% csrf_token %}
+              <input type="hidden" name="invitation_id" value="{{ invitation.id }}">
+              <button type="submit" name="approve_invitation_btn" value="1" class="btn-primary">Approve</button>
+            </form>
+          </div>
+        {% endfor %}
+      </div>
+      {% endif %}
+
+      {% if user_membership.role == "owner" and pending_owner_changes %}
+      <div class="card">
+        <h3>Manager pay changes awaiting approval</h3>
+        <p class="subtext">Proposed salaries and promotions take effect only after you approve them.</p>
+        {% for cr in pending_owner_changes %}
+          <div class="invite-item">
+            <div class="invite-item-info">
+              <span class="invite-email">{{ cr.membership.user }}</span>
+              <div class="invite-sub">
+                <span>{{ cr.new_role }} &middot; {{ cr.new_wage_type }} {{ cr.new_wage }} &middot; proposed by {{ cr.requested_by }}</span>
+              </div>
+            </div>
+            <form method="POST">
+              {% csrf_token %}
+              <input type="hidden" name="change_request_id" value="{{ cr.id }}">
+              <button type="submit" name="approve_change_request_btn" value="1" class="btn-primary">Approve</button>
+            </form>
+          </div>
+        {% endfor %}
+      </div>
+      {% endif %}
+
       {% if can_manage %}
       <div class="card">
         <h3>Pending invitations</h3>
@@ -475,6 +525,10 @@
           <li>
             <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><path d="M20 6 9 17l-5-5"/></svg>
             Only an owner can remove someone from the store.
+          </li>
+          <li>
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><path d="M20 6 9 17l-5-5"/></svg>
+            Manager invitations, new managers and pay changes need owner approval and stay within the owner's salary/commission limits (set in Edit Store).
           </li>
         </ul>
       </div>

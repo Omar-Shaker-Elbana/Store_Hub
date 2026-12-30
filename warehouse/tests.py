@@ -84,13 +84,21 @@ class IncomingViewTests(DeliveryTestCase):
         self.client.force_login(self.staff)
         self.assertEqual(list(self.client.get(self.url).context["arriving_claims"]), [])
 
-    def test_expired_couriers_disappear_from_arriving(self):
+    def test_expired_unpicked_couriers_disappear_from_arriving(self):
+        order, [so] = self.order_with_stores(1)
+        claim = self.claim(self.ship(so))
+        self.expire(claim)
+        self.client.force_login(self.staff)
+        self.assertEqual(list(self.client.get(self.url).context["arriving_claims"]), [])
+
+    def test_overdue_picked_up_courier_stays_flagged_as_arriving(self):
+        # Issue 17: the courier still holds the merchant's goods.
         order, [so] = self.order_with_stores(1)
         claim = self.claim(self.ship(so))
         self.pick_up(claim)
         self.expire(claim)
         self.client.force_login(self.staff)
-        self.assertEqual(list(self.client.get(self.url).context["arriving_claims"]), [])
+        self.assertEqual(list(self.client.get(self.url).context["arriving_claims"]), [claim])
 
     def test_a_courier_never_sees_their_own_handover_code(self):
         both = make_courier("both-hats")

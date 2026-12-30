@@ -12,20 +12,12 @@ Conventions
   then move them with ``so.status = "Shipped"; so.save()`` (the real path:
   fulfillment's finish_claim does exactly that). Where a test needs a row in a
   state *without* firing signals it uses ``queryset.update()``.
-- SQLite (the project's test DB) ignores select_for_update(), so race
-  guarantees are tested two ways: sequentially through the services, and
-  directly against the DB constraints. No real threads.
-
-Known bugs
-----------
-Tests whose class name starts with ``KnownBug`` assert the CORRECT behavior
-and are decorated with ``@unittest.expectedFailure``: they pass (as "expected
-failures") today, so CI stays green, and they flip to "unexpected success"
-the moment someone fixes the bug. When that happens, delete the decorator.
-Each carries a BUG-n tag matching the review notes.
+- On SQLite, select_for_update() is a no-op, so race guarantees are tested
+  here sequentially through the services and against the DB constraints.
+  Threaded concurrency races against PostgreSQL row locks live in
+  ``delivery/tests_concurrency.py``.
 """
 
-import unittest
 from datetime import timedelta
 from decimal import Decimal
 from io import StringIO
@@ -44,20 +36,13 @@ from django.utils import timezone
 from merchant_interface.models import Niche, Store
 from notifications.models import Notification
 from orders.models import Order, OrderItem, StoreOrder
+from payments.models import Account, LedgerEntry
+from payments.rates import DELIVERY_FEE
+from payments.services import user_account, wallet_balance
 from products.models import Category, Product
 from users.models import Profile
 from warehouse import services as wh_services
 from warehouse.models import WarehouseTask
-
-from users.models import Profile
-from warehouse import services as wh_services
-from warehouse.models import WarehouseTask
-
-from . import services
-
-from payments.models import Account, LedgerEntry
-from payments.services import user_account, wallet_balance
-from payments.rates import DELIVERY_FEE
 
 from . import services
 from .models import (
@@ -118,7 +103,13 @@ def make_warehouse_staff(username=None):
 def make_store(name=None):
     n = _next("store")
     niche = Niche.objects.create(name=f"Niche-{_next('niche')}")
-    return Store.objects.create(name=name or f"Store {n}", niche=niche)
+    store = Store.objects.create(name=name or f"Store {n}", niche=niche)
+    StorePickupLocation.objects.create(
+        store=store,
+        address=f"{n} Market Street, Cairo, Egypt",
+        phone=f"+20 100 200 {n:04d}",
+    )
+    return store
 
 
 def make_product(store, name="Widget", price=Decimal("50.00")):
@@ -229,9 +220,6 @@ class DeliveryTestCase(TestCase):
     def pack(self, order, worker=None):
         """Claim and finish the order's warehouse packing task, which is
         what opens the dropoff mission."""
-        from warehouse import services as wh_services
-        from warehouse.models import WarehouseTask
-
         worker = worker or self.staff
         task = WarehouseTask.objects.exclude(status="cancelled").get(order=order)
         claim, error = wh_services.claim_task(task_id=task.pk, user=worker)
@@ -619,17 +607,34 @@ class CreatePickupMissionTests(DeliveryTestCase):
 
     def test_uses_the_stores_pickup_location_when_present(self):
         order, [so] = self.order_with_stores(1)
-        StorePickupLocation.objects.create(store=so.store, address="5 Souq St, Giza", phone="0111")
+        StorePickupLocation.objects.update_or_create(
+            store=so.store, defaults={"address": "5 Souq St, Giza", "phone": "0111"}
+        )
         mission, _ = services.create_pickup_mission(so)
         self.assertEqual(mission.pickup_address, "5 Souq St, Giza")
         self.assertIn(so.store.name, mission.pickup_contact)
         self.assertIn("0111", mission.pickup_contact)
 
-    def test_falls_back_to_placeholder_when_no_pickup_location(self):
+    def test_refuses_dispatch_and_warns_owner_when_no_pickup_location(self):
+        from merchant_interface.models import Membership
+
         order, [so] = self.order_with_stores(1)
-        mission, _ = services.create_pickup_mission(so)
-        self.assertIn("no pickup address on file", mission.pickup_address)
-        self.assertIn(so.store.name, mission.pickup_address)
+        StorePickupLocation.objects.filter(store=so.store).delete()
+        owner = make_user("pickup_owner")
+        Membership.objects.create(
+            user=owner, store=so.store, role="owner",
+            wage_type="percentage", wage=Decimal("100.00"),
+        )
+        mission, error = services.create_pickup_mission(so)
+        self.assertIsNone(mission)
+        self.assertIn("no pickup address on file", error)
+        self.assertFalse(DeliveryMission.objects.filter(store_order=so).exists())
+        notes = notes_for(owner)
+        self.assertEqual(len(notes), 1)
+        self.assertIn("pickup address", notes[0].lower())
+        # Repeating never spams the owner with duplicate warnings.
+        services.create_pickup_mission(so)
+        self.assertEqual(len(notes_for(owner)), 1)
 
     def test_snapshot_contains_only_this_stores_items(self):
         order, [so1, so2] = self.order_with_stores(2)
@@ -665,7 +670,9 @@ class CreatePickupMissionTests(DeliveryTestCase):
 
     def test_snapshot_is_frozen_against_later_edits(self):
         order, [so] = self.order_with_stores(1)
-        StorePickupLocation.objects.create(store=so.store, address="Old Address, Giza")
+        StorePickupLocation.objects.update_or_create(
+            store=so.store, defaults={"address": "Old Address, Giza"}
+        )
         mission, _ = services.create_pickup_mission(so)
         StorePickupLocation.objects.filter(store=so.store).update(address="New Address, Giza")
         self.warehouse.address = "Moved, Alexandria"
@@ -1383,8 +1390,22 @@ class CompleteClaimTests(DeliveryTestCase):
             LedgerEntry.objects.filter(account__user=self.courier, kind="delivery_trip").count(), 1
         )
 
-    def test_cannot_complete_after_the_window_expired(self):
+    def test_picked_up_claim_stays_active_after_the_window_and_can_finish(self):
+        # Issue 17: a picked-up mission is never reopened automatically.
         order, so, mission, claim = self.pickup_claim_picked_up()
+        self.expire(claim)
+        services.release_expired_claims()
+        claim.refresh_from_db()
+        self.assertEqual(claim.status, "picked_up")
+        self.assertIsNotNone(claim.flagged_overdue_at)
+        result, error = self.complete(claim)
+        self.assertIsNone(error)
+        self.assertIsNotNone(result)
+
+    def test_cannot_complete_after_the_window_expired(self):
+        order, [so] = self.order_with_stores(1)
+        mission = self.ship(so)
+        claim = self.claim(mission)
         self.expire(claim)
         result, error = self.complete(claim)
         self.assertIsNone(result)
@@ -1503,7 +1524,8 @@ class ReleaseExpiredClaimsTests(DeliveryTestCase):
         self.assertEqual(services.release_expired_claims(), 0)
         self.assertEqual(len(notes_for(self.courier)), 1)
 
-    def test_picked_up_dropoff_that_expires_reverts_the_order_to_at_warehouse(self):
+    def test_picked_up_dropoff_that_expires_stays_with_the_courier_and_flags_staff(self):
+        # Issue 17: never auto-reopen a picked-up mission.
         order, [so], dropoff = self.order_at_warehouse(1)
         claim = self.claim(dropoff, self.courier2)
         self.pick_up(claim, self.courier2)
@@ -1511,17 +1533,21 @@ class ReleaseExpiredClaimsTests(DeliveryTestCase):
         self.assertEqual(so.status, "Out for Delivery")
 
         self.expire(claim)
-        services.release_expired_claims()
+        self.assertEqual(services.release_expired_claims(), 0)
 
         so.refresh_from_db()
         order.refresh_from_db()
         dropoff.refresh_from_db()
-        self.assertEqual(so.status, "At Warehouse")
-        self.assertEqual(order.status, "At Warehouse")
+        claim.refresh_from_db()
+        self.assertEqual(so.status, "Out for Delivery")
+        self.assertEqual(order.status, "Out for Delivery")
         self.assertEqual(dropoff.status, "open")
-        self.assertIn(dropoff, services.open_missions("dropoff"))
-        # ...and a new courier can take it from there.
-        self.claim(dropoff, self.courier)
+        self.assertEqual(claim.status, "picked_up")
+        self.assertIsNotNone(claim.flagged_overdue_at)
+        self.assertNotIn(dropoff, services.open_missions("dropoff"))
+        self.assertTrue(any("Overdue" in n for n in notes_for(self.courier2)))
+        # Flag once, not on every sweep.
+        self.assertEqual(services.flag_overdue_claims(), 0)
 
     def test_picked_up_pickup_that_expires_does_not_touch_the_store_order_status(self):
         order, [so] = self.order_with_stores(1)
@@ -1529,7 +1555,9 @@ class ReleaseExpiredClaimsTests(DeliveryTestCase):
         self.pick_up(claim)
         self.expire(claim)
         services.release_expired_claims()
+        claim.refresh_from_db()
         so.refresh_from_db()
+        self.assertEqual(claim.status, "picked_up")
         self.assertEqual(so.status, "Shipped")
 
     def test_fresh_claims_of_other_couriers_are_untouched(self):
@@ -2108,12 +2136,12 @@ class ReleaseExpiredCommandTests(DeliveryTestCase):
 
 
 # ===========================================================================
-# 16. KNOWN BUGS — each asserts the CORRECT behavior and is an expected
-#     failure today. Remove the decorator once the bug is fixed.
+# 16. REGRESSION TESTS — bugs found in earlier reviews, now fixed and kept
+#     passing here so they do not come back.
 # ===========================================================================
 
 
-class KnownBugTests(DeliveryTestCase):
+class FixedBugRegressionTests(DeliveryTestCase):
  
     def test_BUG1_area_hint_must_not_reveal_a_short_address_in_full(self):
         """area_hint promises 'coarse location ... without seeing a shopper's

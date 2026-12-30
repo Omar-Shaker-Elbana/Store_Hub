@@ -1,7 +1,7 @@
 from django import forms
 from django.core.exceptions import ValidationError
 
-from .models import CartItem, WishlistItem
+from .models import CartItem
 
 
 class CartItemForm(forms.ModelForm):

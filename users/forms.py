@@ -17,6 +17,7 @@ class CustomSignupForm(SignupForm):
         required=False,
     )
     country = forms.CharField(max_length=100, required=False)
+    phone = forms.CharField(max_length=20, required=False)
 
     def save(self, request):
         user = super().save(request)  # allauth handles user + EmailAddress creation
@@ -26,6 +27,7 @@ class CustomSignupForm(SignupForm):
         profile.picture = self.cleaned_data.get("picture")
         profile.gender = self.cleaned_data.get("gender")
         profile.country = self.cleaned_data.get("country")
+        profile.phone = self.cleaned_data.get("phone") or None
         profile.save()
 
         return user

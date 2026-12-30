@@ -1,10 +1,11 @@
 import logging
 
 from django.db import transaction
-from django.db.models.signals import post_save, pre_save
+from django.db.models.signals import post_delete, post_save, pre_save
 from django.dispatch import receiver
 
 from orders.models import StoreOrder
+from warehouse.models import Warehouse
 
 from . import services
 
@@ -48,7 +49,24 @@ def react_to_store_order_status(sender, instance, **kwargs):
                     logger.warning(
                         "No pickup mission for StoreOrder #%s: %s", instance.pk, error
                     )
+                    if "warehouse" in error.lower():
+                        # Staff get a live alert listing every blocked order (27).
+                        services.alert_staff_no_warehouse()
             elif instance.status == "Cancelled":
                 services.handle_store_order_cancelled(instance)
     except Exception:
         logger.exception("delivery: reacting to StoreOrder #%s failed", instance.pk)
+
+
+@receiver(post_save, sender=Warehouse)
+@receiver(post_delete, sender=Warehouse)
+def retry_delivery_when_warehouse_changes(sender, instance, **kwargs):
+    """A missing warehouse should never leave orders stuck: as soon as an
+    active warehouse exists, dispatch the pickup missions and packing tasks
+    that were blocked (27)."""
+    if kwargs.get("raw"):
+        return
+    try:
+        services.retry_blocked_warehouse_orders()
+    except Exception:
+        logger.exception("delivery: retrying blocked orders after warehouse change failed")

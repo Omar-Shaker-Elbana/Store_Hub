@@ -1,0 +1,121 @@
+{% load static %}
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>Notifications | StoreHub</title>
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<link rel="shortcut icon" href="{% static 'landing/imgs/favicon.png' %}" type="image/x-icon">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Poppins:wght@500;600;700;800&family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
+<style>
+  :root{
+    --bg:#f8fafc; --surface:#ffffff; --text:#1e293b; --muted:#64748b;
+    --border:#e2e8f0; --accent:#1a49aa; --accent-light:#eef3fd; --accent-2:#3b6fe0;
+    --danger:#ef4444; --danger-light:#fef2f2; --success:#16a34a;
+    --radius:16px; --radius-sm:10px;
+    --shadow:0 4px 20px rgba(30,41,59,0.06);
+  }
+  *{box-sizing:border-box}
+  body{margin:0;background:var(--bg);color:var(--text);font-family:'Inter',system-ui,-apple-system,sans-serif;padding-bottom:60px}
+  h1,h2,h3{font-family:'Poppins',sans-serif;margin:0}
+  nav{position:sticky;top:0;z-index:20;background:rgba(255,255,255,.92);backdrop-filter:blur(12px);border-bottom:1px solid var(--border);padding:14px 34px;display:flex;align-items:center;justify-content:space-between;gap:24px}
+  .brand img{height:34px;display:block}
+  .nav-links{display:flex;align-items:center;gap:26px}
+  .nav-links a{color:var(--muted);font-weight:600;font-size:14.5px;text-decoration:none;display:flex;align-items:center;gap:6px;transition:color .2s}
+  .nav-links a:hover,.nav-links a.active{color:var(--accent)}
+  .badge{background:var(--danger);color:#fff;font-size:11px;font-weight:700;border-radius:999px;padding:2px 7px;line-height:1.4}
+  .wrap{max-width:860px;margin:0 auto;padding:34px 24px}
+  .hero{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:14px;margin-bottom:26px}
+  .hero h1{font-size:26px;font-weight:700}
+  .hero p{color:var(--muted);font-size:14px;margin:6px 0 0}
+  .btn{border:1px solid var(--border);background:var(--surface);color:var(--accent);border-radius:999px;padding:8px 16px;font-size:13px;font-weight:600;cursor:pointer;text-decoration:none;display:inline-flex;align-items:center;gap:6px;font-family:inherit}
+  .btn:hover{background:var(--accent-light)}
+  .btn-primary{background:linear-gradient(90deg,var(--accent),var(--accent-2));border:none;color:#fff}
+  .btn-primary:hover{background:linear-gradient(90deg,var(--accent),var(--accent-2));opacity:.94}
+  .section-title{display:flex;align-items:center;gap:10px;font-size:16px;font-weight:700;margin:24px 0 12px}
+  .count{background:var(--accent-light);color:var(--accent);font-size:12px;border-radius:999px;padding:2px 9px}
+  .card{background:var(--surface);border:1px solid var(--border);border-radius:var(--radius);box-shadow:var(--shadow);padding:16px 20px;margin-bottom:10px;display:flex;align-items:flex-start;justify-content:space-between;gap:16px}
+  .card.unread{border-left:4px solid var(--accent)}
+  .message{font-size:14px;line-height:1.55;color:var(--text);text-decoration:none}
+  .card a.message:hover{color:var(--accent)}
+  .when{display:block;color:var(--muted);font-size:12px;margin-top:6px}
+  .actions{display:flex;gap:8px;flex-shrink:0;flex-wrap:wrap}
+  .btn-sm{padding:5px 11px;font-size:12px}
+  .empty{text-align:center;padding:40px 20px;background:var(--surface);border:1px dashed var(--border);border-radius:var(--radius);color:var(--muted)}
+  .empty h3{color:var(--text);font-size:15px;margin-bottom:6px}
+  .toast{position:fixed;top:76px;right:22px;z-index:50;background:#fff;border:1px solid var(--border);border-left:4px solid var(--success);border-radius:12px;box-shadow:var(--shadow);padding:12px 16px;max-width:360px;font-size:13.5px;margin-bottom:10px}
+  .toast.error{border-left-color:var(--danger)}
+  @media(max-width:600px){.wrap{padding:20px 14px}nav{padding:12px 16px}.nav-links{gap:14px}.card{flex-direction:column}}
+</style>
+</head>
+<body>
+
+<nav>
+  <a href="{% url 'home' %}" class="brand">
+    <img src="{% static 'landing/imgs/logo.png' %}" alt="StoreHub logo">
+  </a>
+  <div class="nav-links">
+    <a href="{% url 'home' %}">Home</a>
+    <a href="{% url 'all_my_stores' %}">My Stores</a>
+    <a href="{% url 'notifications' %}" class="active">Notifications{% if unread_notification_count %} <span class="badge">{{ unread_notification_count }}</span>{% endif %}</a>
+    <a href="{% url 'profile' %}">Profile</a>
+  </div>
+</nav>
+
+<div id="toast-stack">
+  {% if messages %}
+    {% for message in messages %}
+      <div class="toast {% if message.tags == 'success' %}success{% else %}error{% endif %}">{{ message }}</div>
+    {% endfor %}
+  {% endif %}
+</div>
+
+<div class="wrap">
+  <div class="hero">
+    <div>
+      <h1>Notifications</h1>
+      <p>Updates about your orders, store membership and deliveries.</p>
+    </div>
+    {% if unread_messages %}
+      <form method="post">
+        {% csrf_token %}
+        <button type="submit" name="mark_all_read" value="1" class="btn btn-primary">Mark all as read</button>
+      </form>
+    {% endif %}
+  </div>
+
+  <div class="section-title">Unread <span class="count">{{ unread_messages|length }}</span></div>
+  {% for n in unread_messages %}
+    <div class="card unread">
+      <div>
+        <a class="message" href="{% url 'notifications' %}?mark_read={{ n.id }}">{{ n.message }}</a>
+        <span class="when">{{ n.created_at|date:"M j, Y H:i" }}</span>
+      </div>
+      <div class="actions">
+        <form method="post">
+          {% csrf_token %}
+          <input type="hidden" name="notification_id" value="{{ n.id }}">
+          <button type="submit" name="action" value="dismiss" class="btn btn-sm">Dismiss</button>
+        </form>
+      </div>
+    </div>
+  {% empty %}
+    <div class="empty"><h3>All caught up</h3><p>No unread notifications.</p></div>
+  {% endfor %}
+
+  <div class="section-title">Read <span class="count">{{ read_messages|length }}</span></div>
+  {% for n in read_messages %}
+    <div class="card">
+      <div>
+        <span class="message">{{ n.message }}</span>
+        <span class="when">{{ n.created_at|date:"M j, Y H:i" }}</span>
+      </div>
+    </div>
+  {% empty %}
+    <div class="empty"><p>No read notifications yet.</p></div>
+  {% endfor %}
+</div>
+
+</body>
+</html>

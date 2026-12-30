@@ -23,7 +23,6 @@ Run with:
     python manage.py test shopper_interface
 """
 
-import json
 from decimal import Decimal
 from unittest.mock import patch
 
@@ -385,15 +384,10 @@ class CartItemFormTests(ShopperInterfaceTestBase):
         form = CartItemForm(data={"quantity": 5}, product=None)
         self.assertTrue(form.is_valid())
 
-    def test_blank_quantity_is_accepted_due_to_model_blank_true(self):
-        # KNOWN QUIRK: CartItem.quantity has blank=True, so the ModelForm
-        # field isn't required. An empty submission clears cleaned_data to
-        # None, clean_quantity() short-circuits on None, and .save() would
-        # persist quantity=None on an existing item. Flagging via this test
-        # rather than silently relying on it.
+    def test_blank_quantity_is_rejected(self):
+        # CartItem.quantity is required and must be >= 1 (DB constraint).
         form = CartItemForm(data={}, product=self.product)
-        self.assertTrue(form.is_valid())
-        self.assertIsNone(form.cleaned_data.get("quantity"))
+        self.assertFalse(form.is_valid())
 
 
 # ---------------------------------------------------------------------------
@@ -690,7 +684,7 @@ class RemoveCartItemViewTests(ShopperInterfaceTestBase):
 
     def test_removes_item_and_recalculates_total(self):
         self.login()
-        second_item = CartItem.objects.create(
+        CartItem.objects.create(
             cart=self.cart, product=self.product2, quantity=1
         )
         response = self.client.post(self.url)
@@ -746,16 +740,40 @@ class CartViewTests(ShopperInterfaceTestBase):
         messages = [str(m) for m in get_messages(response.wsgi_request)]
         self.assertTrue(any("no longer available" in m for m in messages))
 
-    def test_inactive_product_still_counted_in_total_known_bug(self):
-        # KNOWN BUG: the per-item loop flags inactive/disabled-store products
-        # and tells the shopper they "won't be checked out", but the total
-        # calculation right after doesn't exclude them. Documenting current
-        # behavior here so a future fix shows up as an intentional test change.
+    def test_inactive_product_removed_and_not_counted_in_total(self):
         self.login()
-        CartItem.objects.create(cart=self.cart, product=self.inactive_product, quantity=1)
+        item = CartItem.objects.create(cart=self.cart, product=self.inactive_product, quantity=1)
         self.client.get(self.url)
         self.cart.refresh_from_db()
-        self.assertEqual(self.cart.total_price, Decimal("30.00"))
+        self.assertFalse(CartItem.objects.filter(id=item.id).exists())
+        self.assertEqual(self.cart.total_price, Decimal("0.00"))
+
+    def test_out_of_stock_line_is_removed_not_set_to_zero(self):
+        """Issue 11: stock hitting 0 must remove the line, never save quantity=0."""
+        self.login()
+        item = CartItem.objects.create(cart=self.cart, product=self.product, quantity=2)
+        Product.objects.filter(pk=self.product.pk).update(current_stock=0)
+        response = self.client.get(self.url)
+        self.assertFalse(CartItem.objects.filter(id=item.id).exists())
+        self.assertFalse(CartItem.objects.filter(quantity__lt=1).exists())
+        self.cart.refresh_from_db()
+        self.assertEqual(self.cart.total_price, Decimal("0.00"))
+        messages = [str(m) for m in get_messages(response.wsgi_request)]
+        self.assertTrue(any("out of stock" in m for m in messages))
+
+    def test_cart_item_rejects_zero_quantity_and_db_constraint_forbids_it(self):
+        """Issue 11: model guard and database check both forbid quantity < 1."""
+        with self.assertRaises(ValueError):
+            CartItem.objects.create(cart=self.cart, product=self.product, quantity=0)
+        item = CartItem.objects.create(cart=self.cart, product=self.product, quantity=1)
+        with self.assertRaises(IntegrityError):
+            with transaction.atomic():
+                CartItem.objects.filter(pk=item.pk).update(quantity=0)
+        with self.assertRaises(IntegrityError):
+            with transaction.atomic():
+                CartItem.objects.bulk_create([
+                    CartItem(cart=self.cart, product=self.discounted_product, quantity=0)
+                ])
 
     def test_disabled_store_product_flagged(self):
         self.login()

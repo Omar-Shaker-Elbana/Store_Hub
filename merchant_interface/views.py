@@ -1,3 +1,5 @@
+from decimal import Decimal
+
 from django.contrib import messages
 from django.contrib.auth import get_user_model
 from django.contrib.auth.decorators import login_required
@@ -8,18 +10,15 @@ from django.db.models import Prefetch, Q, Sum
 from django.shortcuts import redirect, render
 from django.utils import timezone
 
+from allauth.account.models import EmailAddress
 from notifications.models import Notification
-from orders.forms import StoreOrderStatusForm
-from orders.models import StoreOrder
 from products.models import Product, Product_Image
 from users.models import Profile
 
 from .forms import (MembershipForm, MembershipInvitationForm, StoreForm,
                     SuggestNicheForm)
 from .models import (Membership, MembershipChangeRequest, MembershipInvitation,
-                     Promotion, Store, SuggestedNiche)
-
-# Create your views here.
+                     Promotion, Store)
 
 User = get_user_model()
 
@@ -29,6 +28,26 @@ class _ChangeAcceptanceError(Exception):
     Raised inside the change-request acceptance transaction to abort and
     roll back cleanly, with a user-facing message.
     """
+
+
+def _invitation_email_verified(user, email):
+    """Only a verified address may see or accept an invitation."""
+    if not email:
+        return False
+    return EmailAddress.objects.filter(user=user, email__iexact=email, verified=True).exists()
+
+
+def _notify_store_owners(store, message, *, sender=None, exclude=None):
+    """Notify every owner of a store about a staffing or pay change."""
+    recipients = User.objects.filter(membership__store=store, membership__role="owner")
+    if sender is not None:
+        sender_id = sender.pk if hasattr(sender, "pk") else sender
+        recipients = recipients.exclude(pk=sender_id)
+    if exclude is not None:
+        exclude_id = exclude.pk if hasattr(exclude, "pk") else exclude
+        recipients = recipients.exclude(pk=exclude_id)
+    for owner in recipients.distinct():
+        Notification.objects.create(recipient=owner, sender=sender, message=message)
 
 
 def _create_membership_change_request(request, user_membership, membership, form):
@@ -45,7 +64,7 @@ def _create_membership_change_request(request, user_membership, membership, form
     if (
         membership.role == "owner"
         and new_role != "owner"
-        and Membership.objects.filter(store=membership.store, role="owner").count() <= 1
+        and Membership.objects.filter(store=membership.store, role="owner", is_active=True).count() <= 1
     ):
         messages.error(request, "This store must have at least one owner.")
         return False
@@ -59,12 +78,15 @@ def _create_membership_change_request(request, user_membership, membership, form
         )
         return False
 
+    needs_owner_approval = user_membership.role == "manager"
     MembershipChangeRequest.objects.create(
         membership=membership,
         requested_by=request.user,
         new_role=new_role,
         new_wage_type=form.cleaned_data["wage_type"],
         new_wage=form.cleaned_data["wage"],
+        requires_owner_approval=needs_owner_approval,
+        owner_approved=not needs_owner_approval,
     )
     Notification.objects.create(
         recipient=membership.user,
@@ -72,9 +94,25 @@ def _create_membership_change_request(request, user_membership, membership, form
         message=(
             f"{request.user} proposed changes to your membership at "
             f"{membership.store.name}. Review and respond."
+            + (" An owner must approve this first." if needs_owner_approval else "")
         ),
     )
-    messages.success(request, "Change request sent for approval!")
+    _notify_store_owners(
+        membership.store,
+        (
+            f"{request.user} proposed a {new_role} / "
+            f"{form.cleaned_data['wage_type']} {form.cleaned_data['wage']} change "
+            f"for {membership.user} at {membership.store.name}. "
+            + ("Owner approval is required." if needs_owner_approval else "")
+        ),
+        sender=request.user,
+    )
+    messages.success(
+        request,
+        "Change request sent for owner approval!"
+        if needs_owner_approval
+        else "Change request sent for approval!",
+    )
     return True
 
 
@@ -87,7 +125,7 @@ def show_store(request, store_id):
     if not store.enabled:
         is_member = (
             request.user.is_authenticated
-            and Membership.objects.filter(user=request.user, store=store).exists()
+            and Membership.objects.filter(user=request.user, store=store, is_active=True).exists()
         )
         if not is_member:
             messages.error(request, "This store is currently closed.")
@@ -116,7 +154,7 @@ def show_store(request, store_id):
         "store": store,
         "store_products": store_products,
         "is_store_member": request.user.is_authenticated
-        and Membership.objects.filter(user=request.user, store=store).exists(),
+        and Membership.objects.filter(user=request.user, store=store, is_active=True).exists(),
     }
 
     if request.headers.get("x-requested-with") == "XMLHttpRequest":
@@ -176,16 +214,16 @@ def manage_store_invitations(request, store_id):
         messages.error(request, "Store not found.")
         return redirect("create_store")
 
-    user_membership = Membership.objects.filter(user=request.user, store=store).first()
+    user_membership = Membership.objects.filter(user=request.user, store=store, is_active=True).first()
     if not user_membership:
         messages.error(request, "You do not have permission to view this store.")
         return redirect("create_store")
 
     can_manage = user_membership.role in ("owner", "manager")
 
-    owners = Membership.objects.filter(store=store, role="owner")
-    managers = Membership.objects.filter(store=store, role="manager")
-    helpers = Membership.objects.filter(store=store, role="helper")
+    owners = Membership.objects.filter(store=store, role="owner", is_active=True)
+    managers = Membership.objects.filter(store=store, role="manager", is_active=True)
+    helpers = Membership.objects.filter(store=store, role="helper", is_active=True)
     pending_invitations = MembershipInvitation.objects.filter(
         store=store, status="pending"
     )
@@ -227,7 +265,7 @@ def manage_store_invitations(request, store_id):
                 if (
                     invitee_user
                     and Membership.objects.filter(
-                        user=invitee_user, store=store
+                        user=invitee_user, store=store, is_active=True
                     ).exists()
                 ):
                     messages.error(
@@ -245,21 +283,133 @@ def manage_store_invitations(request, store_id):
                     )
                     return redirect("manage_store_invitations", store_id=store.id)
 
+                needs_owner_approval = user_membership.role == "manager"
                 invitation = invitation_form.save(commit=False)
                 invitation.inviter = request.user
                 invitation.store = store
+                invitation.invitee = None if needs_owner_approval else invitee_user
+                invitation.requires_owner_approval = needs_owner_approval
+                invitation.owner_approved = not needs_owner_approval
+                invitation.save()
+                if needs_owner_approval:
+                    _notify_store_owners(
+                        store,
+                        (
+                            f"{request.user} proposed inviting "
+                            f"{invitation.invitee_email} as a {invitation.role} "
+                            f"({invitation.wage_type} {invitation.wage}) at "
+                            f"{store.name}. Owner approval is required before "
+                            "the invitation is sent."
+                        ),
+                        sender=request.user,
+                    )
+                    messages.success(
+                        request,
+                        "Invitation sent to store owners for approval.",
+                    )
+                else:
+                    if invitee_user:
+                        Notification.objects.create(
+                            recipient=invitee_user,
+                            sender=request.user,
+                            message=(
+                                f"You have been invited to join {store.name} as a {invitation.role}. "
+                                f"Accept with this one-time link: {invitation.accept_path()}"
+                            ),
+                        )
+                    _notify_store_owners(
+                        store,
+                        f"{request.user} invited {invitation.invitee_email} as a "
+                        f"{invitation.role} ({invitation.wage_type} {invitation.wage}) "
+                        f"at {store.name}.",
+                        sender=request.user,
+                    )
+                    messages.success(request, "Invitation sent successfully!")
+                return redirect("manage_store_invitations", store_id=store.id)
+            else:
+                messages.error(request, "Error sending invitation. Please try again.")
+
+        elif "approve_invitation_btn" in request.POST:
+            if user_membership.role != "owner":
+                messages.error(request, "Only an owner can approve manager invitations.")
+                return redirect("manage_store_invitations", store_id=store.id)
+            invitation = MembershipInvitation.objects.filter(
+                id=request.POST.get("invitation_id"),
+                store=store,
+                status="pending",
+                requires_owner_approval=True,
+                owner_approved=False,
+            ).select_related("inviter").first()
+            if invitation:
+                invitation.owner_approved = True
+                invitee_user = User.objects.filter(
+                    email__iexact=invitation.invitee_email
+                ).first()
                 invitation.invitee = invitee_user
                 invitation.save()
                 if invitee_user:
                     Notification.objects.create(
                         recipient=invitee_user,
                         sender=request.user,
-                        message=f"You have been invited to join {store.name} as a {invitation.role}.",
+                        message=(
+                            f"You have been invited to join {store.name} as a {invitation.role}. "
+                            f"Accept with this one-time link: {invitation.accept_path()}"
+                        ),
                     )
-                messages.success(request, "Invitation sent successfully!")
-                return redirect("manage_store_invitations", store_id=store.id)
+                Notification.objects.create(
+                    recipient=invitation.inviter,
+                    sender=request.user,
+                    message=(
+                        f"{request.user} approved your invitation for "
+                        f"{invitation.invitee_email} at {store.name}."
+                    ),
+                )
+                _notify_store_owners(
+                    store,
+                    f"{request.user} approved the invitation for "
+                    f"{invitation.invitee_email} as a {invitation.role} at {store.name}.",
+                    sender=request.user,
+                )
+                messages.success(request, "Invitation approved and sent.")
             else:
-                messages.error(request, "Error sending invitation. Please try again.")
+                messages.error(request, "Pending manager invitation not found.")
+            return redirect("manage_store_invitations", store_id=store.id)
+
+        elif "approve_change_request_btn" in request.POST:
+            if user_membership.role != "owner":
+                messages.error(request, "Only an owner can approve manager pay changes.")
+                return redirect("manage_store_invitations", store_id=store.id)
+            change_request = MembershipChangeRequest.objects.filter(
+                id=request.POST.get("change_request_id"),
+                membership__store=store,
+                status="pending",
+                requires_owner_approval=True,
+                owner_approved=False,
+            ).select_related("membership", "membership__user").first()
+            if change_request:
+                change_request.owner_approved = True
+                change_request.save()
+                Notification.objects.create(
+                    recipient=change_request.membership.user,
+                    sender=request.user,
+                    message=(
+                        f"{request.user} approved the membership change "
+                        f"{change_request.requested_by} proposed for you at "
+                        f"{store.name}. Review and respond."
+                    ),
+                )
+                _notify_store_owners(
+                    store,
+                    f"{request.user} approved the {change_request.new_role} / "
+                    f"{change_request.new_wage_type} {change_request.new_wage} "
+                    f"change proposed by {change_request.requested_by} for "
+                    f"{change_request.membership.user} at {store.name}.",
+                    sender=request.user,
+                )
+                messages.success(request, "Change request approved.")
+            else:
+                messages.error(request, "Pending manager change request not found.")
+            return redirect("manage_store_invitations", store_id=store.id)
 
         elif "cancel_invitation_btn" in request.POST:
             invitation_id = request.POST.get("invitation_id")
@@ -267,8 +417,17 @@ def manage_store_invitations(request, store_id):
                 id=invitation_id, store=store, status="pending"
             ).first()
             if invitation:
+                if user_membership.role != "owner" and invitation.inviter_id != request.user.id:
+                    messages.error(request, "You can only cancel your own invitations.")
+                    return redirect("manage_store_invitations", store_id=store.id)
                 invitation.status = "rejected"
                 invitation.save()
+                _notify_store_owners(
+                    store,
+                    f"{request.user} canceled the invitation for "
+                    f"{invitation.invitee_email} at {store.name}.",
+                    sender=request.user,
+                )
                 messages.success(request, "Invitation canceled successfully!")
             else:
                 messages.error(request, "Invitation not found.")
@@ -289,6 +448,26 @@ def manage_store_invitations(request, store_id):
         "managers": managers,
         "helpers": helpers,
         "pending_invitations": pending_invitations,
+        "pending_owner_invitations": (
+            MembershipInvitation.objects.filter(
+                store=store,
+                status="pending",
+                requires_owner_approval=True,
+                owner_approved=False,
+            ).select_related("inviter")
+            if user_membership.role == "owner"
+            else MembershipInvitation.objects.none()
+        ),
+        "pending_owner_changes": (
+            MembershipChangeRequest.objects.filter(
+                membership__store=store,
+                status="pending",
+                requires_owner_approval=True,
+                owner_approved=False,
+            ).select_related("membership", "membership__user", "requested_by")
+            if user_membership.role == "owner"
+            else MembershipChangeRequest.objects.none()
+        ),
         "can_manage": can_manage,
     }
 
@@ -302,7 +481,7 @@ def edit_store(request, store_id):
         messages.error(request, "Store not found.")
         return redirect("create_store")
 
-    user_membership = Membership.objects.filter(user=request.user, store=store).first()
+    user_membership = Membership.objects.filter(user=request.user, store=store, is_active=True).first()
     if not user_membership or user_membership.role != "owner":
         messages.error(request, "You do not have permission to edit this store.")
         return redirect("create_store")
@@ -340,7 +519,7 @@ def edit_store(request, store_id):
 
 @login_required
 def all_my_stores(request):
-    memberships = Membership.objects.filter(user=request.user).select_related(
+    memberships = Membership.objects.filter(user=request.user, is_active=True).select_related(
         "store", "store__niche"
     )
     if not memberships:
@@ -364,7 +543,7 @@ def edit_membership(request, membership_id):
         return redirect("all_my_stores")
 
     user_membership = Membership.objects.filter(
-        user=request.user, store=membership.store
+        user=request.user, store=membership.store, is_active=True
     ).first()
 
     if not user_membership:
@@ -389,7 +568,7 @@ def edit_membership(request, membership_id):
     can_remove = user_membership.role == "owner"
 
     other_owners_wage = (
-        Membership.objects.filter(store=membership.store, role="owner")
+        Membership.objects.filter(store=membership.store, role="owner", is_active=True)
         .exclude(pk=membership.pk)
         .aggregate(total=Sum("wage"))["total"]
         or 0
@@ -402,13 +581,12 @@ def edit_membership(request, membership_id):
     requester_available_wage = (
         (user_membership.wage or 0) if user_membership.role == "owner" else 0
     )
-    current_target_wage = (membership.wage or 0) if membership.role == "owner" else 0
 
     # Every OTHER owner's share (excluding both this member and the
     # requester) is the fixed floor. Whatever's left of the 100% can be
     # freely reallocated between this member and the requester.
     fixed_owners_wage = (
-        Membership.objects.filter(store=membership.store, role="owner")
+        Membership.objects.filter(store=membership.store, role="owner", is_active=True)
         .exclude(pk=membership.pk)
         .exclude(pk=user_membership.pk)
         .aggregate(total=Sum("wage"))["total"]
@@ -459,6 +637,50 @@ def edit_membership(request, membership_id):
     return render(request, "merchant_interface/edit_membership.html", context)
 
 
+def _reassign_owner_share(store, departing_wage, *, exclude_id=None):
+    """Spread a departing owner's profit percentage over the remaining owners.
+
+    Uses cent-level largest-remainder allocation so the shares still total
+    exactly 100.00% (not 99.99% or 100.01%) after any owner leaves.
+    """
+    departing_cents = int(Decimal(departing_wage or 0) * 100)
+    if departing_cents <= 0:
+        return
+    owners = list(
+        Membership.objects.select_for_update()
+        .filter(store=store, role="owner")
+        .exclude(pk=exclude_id)
+        .order_by("pk")
+    )
+    if not owners:
+        return
+
+    existing_cents = sum(int(Decimal(o.wage or 0) * 100) for o in owners)
+    allocations = {}
+    if existing_cents > 0:
+        pieces = []
+        for owner in owners:
+            exact = Decimal(departing_cents * int(Decimal(owner.wage or 0) * 100)) / Decimal(
+                existing_cents
+            )
+            whole = int(exact)
+            pieces.append((exact - whole, owner, whole))
+        leftover = departing_cents - sum(piece[2] for piece in pieces)
+        pieces.sort(key=lambda piece: (-piece[0], piece[1].pk))
+        for index in range(leftover):
+            remainder, owner, whole = pieces[index]
+            pieces[index] = (remainder, owner, whole + 1)
+        allocations = {owner.pk: whole for _, owner, whole in pieces}
+    else:
+        allocations = {owners[0].pk: departing_cents}
+
+    for owner in owners:
+        owner.wage = (owner.wage or Decimal("0.00")) + (
+            Decimal(allocations[owner.pk]) / 100
+        )
+        owner.save(update_fields=["wage"])
+
+
 @login_required
 def remove_membership(request, membership_id):
     membership = (
@@ -466,19 +688,19 @@ def remove_membership(request, membership_id):
         .select_related("user", "store")
         .first()
     )
-    if not membership:
+    if not membership or not membership.is_active:
         messages.error(request, "Membership not found.")
         return redirect("all_my_stores")
 
     store = membership.store
     is_self = membership.user_id == request.user.id
+    user_membership = Membership.objects.filter(
+        user=request.user, store=store, is_active=True
+    ).first()
 
     if is_self:
         can_remove = True
     else:
-        user_membership = Membership.objects.filter(
-            user=request.user, store=store
-        ).first()
         can_remove = user_membership is not None and user_membership.role == "owner"
 
     if not can_remove:
@@ -489,7 +711,7 @@ def remove_membership(request, membership_id):
 
     is_last_owner = (
         membership.role == "owner"
-        and Membership.objects.filter(store=store, role="owner").count() <= 1
+        and Membership.objects.filter(store=store, role="owner", is_active=True).count() <= 1
     )
     if is_last_owner:
         messages.error(
@@ -501,6 +723,17 @@ def remove_membership(request, membership_id):
             return redirect("all_my_stores")
         return redirect("manage_store_invitations", store_id=store.id)
 
+    # Majority rule: only an owner with >50% of the store can remove another
+    # owner; a 1% founder-elected co-owner can never expel the 99% majority.
+    if membership.role == "owner" and not is_self:
+        if not user_membership or (user_membership.wage or Decimal("0")) <= Decimal("50"):
+            messages.error(
+                request,
+                "Only an owner holding more than 50% of this store can remove "
+                "another owner. Agree on a share transfer instead.",
+            )
+            return redirect("manage_store_invitations", store_id=store.id)
+
     if request.method != "POST":
         messages.error(request, "Invalid request.")
         return redirect("all_my_stores")
@@ -508,9 +741,26 @@ def remove_membership(request, membership_id):
     member_name = str(membership.user)
     store_name = store.name
     removed_user = membership.user
-    membership.delete()
+    with transaction.atomic():
+        locked = Membership.objects.select_for_update().filter(pk=membership.pk).first()
+        if not locked:
+            messages.error(request, "Membership not found.")
+            return redirect("all_my_stores")
+        if locked.role == "owner":
+            _reassign_owner_share(store, locked.wage, exclude_id=locked.pk)
+        # Deactivate rather than delete so claims/payroll history and commission
+        # records remain intact (FKs point at memberships). Access is removed
+        # immediately because active checks require is_active=True.
+        locked.is_active = False
+        locked.end_date = timezone.now().date()
+        locked.save(update_fields=["is_active", "end_date"])
 
     if is_self:
+        _notify_store_owners(
+            store,
+            f"{member_name} left {store_name}. Their owner share was reassigned.",
+            sender=request.user,
+        )
         messages.success(request, f"You have left {store_name}.")
         return redirect("all_my_stores")
 
@@ -519,22 +769,42 @@ def remove_membership(request, membership_id):
         sender=request.user,
         message=f"You have been removed from {store_name}.",
     )
+    _notify_store_owners(
+        store,
+        f"{request.user} removed {member_name} from {store_name}.",
+        sender=request.user,
+        exclude=removed_user.id,
+    )
     messages.success(request, f"{member_name} has been removed from {store_name}.")
     return redirect("manage_store_invitations", store_id=store.id)
 
 
 @login_required
 def my_job_invitations(request):
-    received_invitations = MembershipInvitation.objects.filter(
-        Q(invitee=request.user) | Q(invitee_email=request.user.email),
-        status="pending",
+    verified_emails = list(
+        EmailAddress.objects.filter(user=request.user, verified=True).values_list(
+            "email", flat=True
+        )
+    )
+    email_query = Q()
+    for email in verified_emails:
+        email_query |= Q(invitee_email__iexact=email)
+
+    base_received = MembershipInvitation.objects.filter(status="pending").exclude(
+        requires_owner_approval=True, owner_approved=False
+    )
+    received_invitations = base_received.filter(
+        Q(invitee=request.user) | (email_query if verified_emails else Q(pk__in=[])),
+        expires_at__gt=timezone.now(),
     ).select_related("store", "inviter")
     sent_invitations = MembershipInvitation.objects.filter(
         inviter=request.user, status="pending"
     ).select_related("store")
     change_requests = MembershipChangeRequest.objects.filter(
         membership__user=request.user, status="pending"
-    ).select_related("membership__store", "requested_by")
+    ).exclude(requires_owner_approval=True, owner_approved=False).select_related(
+        "membership__store", "requested_by"
+    )
 
     context = {
         "received_invitations": received_invitations,
@@ -548,18 +818,27 @@ def my_job_invitations(request):
 
         if item_type == "invitation":
             invitation_id = request.POST.get("invitation_id")
-            invitation = MembershipInvitation.objects.filter(
-                Q(invitee=request.user) | Q(invitee_email=request.user.email),
+            invitation = base_received.filter(
+                Q(invitee=request.user) | (email_query if verified_emails else Q(pk__in=[])),
                 id=invitation_id,
-                status="pending",
+                expires_at__gt=timezone.now(),
             ).first()
             if not invitation:
                 messages.error(request, "Invitation not found.")
                 return redirect("my_job_invitations")
 
             if action == "accept":
+                if invitation.is_expired:
+                    messages.error(request, "This invitation has expired.")
+                    return redirect("my_job_invitations")
+                if not _invitation_email_verified(request.user, invitation.invitee_email):
+                    messages.error(
+                        request,
+                        "Verify the invited email address before accepting this invitation.",
+                    )
+                    return redirect("my_job_invitations")
                 if Membership.objects.filter(
-                    user=request.user, store=invitation.store
+                    user=request.user, store=invitation.store, is_active=True
                 ).exists():
                     messages.error(request, "You are already a member of this store.")
                     return redirect("my_job_invitations")
@@ -617,6 +896,13 @@ def my_job_invitations(request):
                     )
 
                 invitation.status = "accepted"
+                _notify_store_owners(
+                    invitation.store,
+                    f"{request.user} accepted an invitation to join "
+                    f"{invitation.store.name} as a {invitation.role} "
+                    f"({invitation.wage_type} {invitation.wage}).",
+                    sender=request.user,
+                )
                 Notification.objects.create(
                     recipient=invitation.inviter,
                     sender=request.user,
@@ -628,6 +914,12 @@ def my_job_invitations(request):
                 messages.success(request, "Invitation accepted successfully!")
             elif action == "decline":
                 invitation.status = "rejected"
+                _notify_store_owners(
+                    invitation.store,
+                    f"{request.user} declined an invitation to join "
+                    f"{invitation.store.name} as a {invitation.role}.",
+                    sender=request.user,
+                )
                 Notification.objects.create(
                     recipient=invitation.inviter,
                     sender=request.user,
@@ -651,6 +943,7 @@ def my_job_invitations(request):
                     membership__user=request.user,
                     status="pending",
                 )
+                .exclude(requires_owner_approval=True, owner_approved=False)
                 .select_related("membership")
                 .first()
             )
@@ -694,6 +987,7 @@ def my_job_invitations(request):
                                     user=change_request.requested_by,
                                     store=membership.store,
                                     role="owner",
+                                    is_active=True,
                                 )
                                 .exclude(pk=membership.pk)
                                 .first()
@@ -747,7 +1041,7 @@ def my_job_invitations(request):
                             new_wage_type = "percentage"
                             other_owned = (
                                 Membership.objects.filter(
-                                    store=membership.store, role="owner"
+                                    store=membership.store, role="owner", is_active=True
                                 )
                                 .exclude(pk=membership.pk)
                                 .aggregate(total=Sum("wage"))["total"]
@@ -818,6 +1112,14 @@ def my_job_invitations(request):
                     messages.error(request, str(exc))
                     return redirect("my_job_invitations")
 
+                _notify_store_owners(
+                    change_request.membership.store,
+                    f"{request.user} accepted the {change_request.new_role} / "
+                    f"{change_request.new_wage_type} {change_request.new_wage} "
+                    f"change proposed by {change_request.requested_by} at "
+                    f"{change_request.membership.store.name}.",
+                    sender=request.user,
+                )
                 if transfer_direction == "to_requester":
                     Notification.objects.create(
                         recipient=change_request.requested_by,
@@ -850,6 +1152,13 @@ def my_job_invitations(request):
                 messages.success(request, "Membership changes accepted!")
             elif action == "reject":
                 change_request.status = "rejected"
+                _notify_store_owners(
+                    change_request.membership.store,
+                    f"{request.user} rejected the membership changes proposed "
+                    f"by {change_request.requested_by} at "
+                    f"{change_request.membership.store.name}.",
+                    sender=request.user,
+                )
                 Notification.objects.create(
                     recipient=change_request.requested_by,
                     sender=request.user,
@@ -874,6 +1183,85 @@ def my_job_invitations(request):
 
 
 @login_required
+def accept_invitation(request, token):
+    """One-time invite link: only the verified invited address can accept."""
+    invitation = MembershipInvitation.objects.select_related(
+        "store", "inviter"
+    ).filter(token=token, status="pending").first()
+    if not invitation:
+        messages.error(request, "This invitation is no longer available.")
+        return redirect("my_job_invitations")
+    if invitation.requires_owner_approval and not invitation.owner_approved:
+        messages.error(request, "This invitation is waiting for owner approval.")
+        return redirect("my_job_invitations")
+    if invitation.is_expired:
+        messages.error(request, "This invitation has expired.")
+        return redirect("my_job_invitations")
+    if not _invitation_email_verified(request.user, invitation.invitee_email):
+        messages.error(
+            request,
+            "Verify the invited email address before accepting this invitation.",
+        )
+        return redirect("my_job_invitations")
+    if Membership.objects.filter(user=request.user, store=invitation.store, is_active=True).exists():
+        messages.error(request, "You are already a member of this store.")
+        return redirect("my_job_invitations")
+    if not invitation.store.enabled:
+        messages.error(request, f"{invitation.store.name} is currently closed and not accepting new members.")
+        return redirect("my_job_invitations")
+
+    # Reuse the same acceptance rules by posting through the existing path.
+    if invitation.role == "owner":
+        with transaction.atomic():
+            inviter_membership = (
+                Membership.objects.select_for_update()
+                .filter(user=invitation.inviter, store=invitation.store)
+                .first()
+            )
+            available = (inviter_membership.wage or 0) if inviter_membership else 0
+            if not inviter_membership or invitation.wage > available:
+                messages.error(request, f"{invitation.inviter} no longer owns enough profit share to honor this invitation.")
+                return redirect("my_job_invitations")
+            inviter_membership.wage = available - invitation.wage
+            if inviter_membership.wage <= 0:
+                inviter_membership.wage = 0
+                inviter_membership.role = "manager"
+            inviter_membership.save()
+            Membership.objects.create(
+                user=request.user,
+                store=invitation.store,
+                role=invitation.role,
+                wage_type=invitation.wage_type,
+                wage=invitation.wage,
+                join_date=timezone.now().date(),
+            )
+    else:
+        Membership.objects.create(
+            user=request.user,
+            store=invitation.store,
+            role=invitation.role,
+            wage_type=invitation.wage_type,
+            wage=invitation.wage,
+            join_date=timezone.now().date(),
+        )
+    invitation.status = "accepted"
+    invitation.invitee = request.user
+    invitation.save()
+    _notify_store_owners(
+        invitation.store,
+        f"{request.user} accepted an invitation to join {invitation.store.name} as a {invitation.role} ({invitation.wage_type} {invitation.wage}).",
+        sender=request.user,
+    )
+    Notification.objects.create(
+        recipient=invitation.inviter,
+        sender=request.user,
+        message=f"{request.user} accepted your invitation to join {invitation.store.name}.",
+    )
+    messages.success(request, f"You joined {invitation.store.name}.")
+    return redirect("my_job_invitations")
+
+
+@login_required
 def my_promotion_history(request):
     if request.method == "POST":
         promotion_id = request.POST.get("promotion_id")
@@ -888,7 +1276,7 @@ def my_promotion_history(request):
             messages.success(request, "Visibility updated.")
         return redirect("my_promotion_history")
 
-    memberships = Membership.objects.filter(user=request.user).select_related("store")
+    memberships = Membership.objects.filter(user=request.user, is_active=True).select_related("store")
     promotions = Promotion.objects.filter(Receiver=request.user).select_related(
         "store", "Giver"
     )
@@ -994,7 +1382,7 @@ def manage_store_inventory(request, store_id):
         messages.error(request, "Store not found.")
         return redirect("create_store")
 
-    user_membership = Membership.objects.filter(user=request.user, store=store).first()
+    user_membership = Membership.objects.filter(user=request.user, store=store, is_active=True).first()
     if not user_membership:
         messages.error(request, "You do not have permission to view this store.")
         return redirect("create_store")
@@ -1034,38 +1422,3 @@ def become_merchant(request):
 
     return render(request, "merchant_interface/become_merchant.html")
 
-# @login_required
-# def store_analytics(request, store_id):
-#     store = Store.objects.filter(id=store_id).first()
-#     if not store:
-#         messages.error(request, "Store not found.")
-#         return redirect("create_store")
-
-#     user_membership = Membership.objects.filter(user=request.user, store=store).first()
-#     if not user_membership:
-#         messages.error(request, "You do not have permission to view this store.")
-#         return redirect("create_store")
-
-#     # Placeholder for analytics data retrieval and processing
-
-#     context = {"store": store, "membership": user_membership}
-
-#     return render(request, "merchant_interface/my_store.html", context)
-
-# @login_required
-# def user_analytics(request, store_id):
-#     store = Store.objects.filter(id=store_id).first()
-#     if not store:
-#         messages.error(request, "Store not found.")
-#         return redirect("create_store")
-
-#     user_membership = Membership.objects.filter(user=request.user, store=store).first()
-#     if not user_membership:
-#         messages.error(request, "You do not have permission to view this store.")
-#         return redirect("create_store")
-
-#     # Placeholder for analytics data retrieval and processing
-
-#     context = {"store": store, "membership": user_membership}
-
-#     return render(request, "merchant_interface/my_analytics.html", context)

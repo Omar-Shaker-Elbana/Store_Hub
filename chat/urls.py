@@ -27,4 +27,14 @@ urlpatterns = [
         views.post_announcement,
         name="post_announcement",
     ),
+    path(
+        "attachments/message/<int:attachment_id>/",
+        views.download_direct_attachment,
+        name="download_direct_attachment",
+    ),
+    path(
+        "attachments/announcement/<int:attachment_id>/",
+        views.download_announcement_attachment,
+        name="download_announcement_attachment",
+    ),
 ]

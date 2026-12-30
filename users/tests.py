@@ -1,6 +1,14 @@
+from io import StringIO
+from unittest.mock import mock_open, patch
+
 from django.contrib.auth.models import User
+from django.core.management import CommandError, call_command
 from django.test import TestCase
 from django.urls import reverse
+
+from delivery.models import DeliveryMission, StorePickupLocation
+from merchant_interface.models import Membership, Store
+from warehouse.models import Warehouse
 
 from .models import Profile, UserSettings
 
@@ -115,6 +123,15 @@ class ProfileViewTests(TestCase):
         self.client.login(username="viewer", password="StrongPass123")
         response = self.client.get(self.url)
         self.assertTemplateUsed(response, "users/new_profile.html")
+
+    def test_preferences_only_show_existing_settings_fields(self):
+        self.client.login(username="viewer", password="StrongPass123")
+        response = self.client.get(self.url)
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(response, 'name="theme"')
+        # `UserSettings.language` was removed in migration 0006.
+        self.assertNotContains(response, "Language")
+        self.assertNotContains(response, "update_settings.language")
 
     def test_post_valid_update_saves_changes(self):
         self.client.login(username="viewer", password="StrongPass123")
@@ -277,3 +294,33 @@ class ChangePasswordViewTests(TestCase):
         self.assertEqual(response.status_code, 200)
         self.user.refresh_from_db()
         self.assertTrue(self.user.check_password("OldPass123"))
+
+
+class SeedDemoDataCommandTests(TestCase):
+    def test_seed_finishes_on_fresh_db_and_reset_reseeds(self):
+        out = StringIO()
+        with patch('users.management.commands.seed_demo_data.open', mock_open(), create=True):
+            call_command('seed_demo_data', stdout=out)
+
+        self.assertTrue(Warehouse.objects.filter(is_default=True, is_active=True).exists())
+        stores = list(Store.objects.all())
+        self.assertTrue(stores)
+        self.assertEqual(StorePickupLocation.objects.count(), len(stores))
+        self.assertEqual(
+            Membership.objects.filter(role='owner', wage_type='percentage').count(), len(stores)
+        )
+        self.assertTrue(DeliveryMission.objects.filter(kind='pickup').exists())
+        for mission in DeliveryMission.objects.filter(kind='pickup'):
+            self.assertNotIn('no pickup address on file', mission.pickup_address)
+            self.assertTrue(mission.items_snapshot)
+
+        # Running again without --reset refuses, and --reset wipes and reseeds.
+        with patch('users.management.commands.seed_demo_data.open', mock_open(), create=True):
+            with self.assertRaises(CommandError):
+                call_command('seed_demo_data', stdout=StringIO(), stderr=StringIO())
+            call_command('seed_demo_data', '--reset', stdout=StringIO())
+
+        self.assertEqual(Store.objects.count(), len(stores))
+        self.assertEqual(User.objects.filter(username='admin').count(), 1)
+        self.assertEqual(StorePickupLocation.objects.count(), len(stores))
+

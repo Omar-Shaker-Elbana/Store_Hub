@@ -151,14 +151,31 @@ class Cart(AbstractProductCollection):
 
 class CartItem(AbstractCollectionItem):
     cart = models.ForeignKey(Cart, on_delete=models.CASCADE, null=True, blank=True)
-    quantity = models.PositiveIntegerField(default=1, null=True, blank=True)
+    quantity = models.PositiveIntegerField(default=1)
 
     class Meta:
         constraints = [
             models.UniqueConstraint(
                 fields=["cart", "product"], name="unique_product_per_cart"
-            )
+            ),
+            models.CheckConstraint(
+                condition=models.Q(quantity__gte=1),
+                name="cart_item_quantity_gte_1",
+            ),
         ]
+
+    def clean(self):
+        super().clean()
+        if self.quantity is None or self.quantity < 1:
+            from django.core.exceptions import ValidationError
+
+            raise ValidationError({"quantity": "Quantity must be at least 1."})
+
+    def save(self, *args, **kwargs):
+        if self.quantity is None or self.quantity < 1:
+            # Prevent silent creation of invalid cart lines.
+            raise ValueError("CartItem.quantity must be at least 1")
+        super().save(*args, **kwargs)
 
     def __str__(self):
         return f"{self.quantity} x {self.product} ({self.cart.user})"

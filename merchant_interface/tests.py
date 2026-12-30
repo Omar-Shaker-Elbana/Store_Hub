@@ -21,8 +21,11 @@ Notes on assumptions (adjust if wrong for your project):
   using your actual required fields.
 """
 
+import itertools
+
 from decimal import Decimal
 
+from allauth.account.models import EmailAddress
 from django.contrib.auth import get_user_model
 from django.core.exceptions import ValidationError
 from django.db import IntegrityError, transaction
@@ -32,6 +35,7 @@ from django.db import connection
 from django.urls import reverse
 from django.utils import timezone
 
+from delivery.models import StorePickupLocation
 from notifications.models import Notification
 from products.models import Category, Product, Product_Image
 
@@ -50,8 +54,6 @@ def make_user(username, email=None, password="testpass123"):
         password=password,
     )
 
-
-import itertools
 
 _niche_seq = itertools.count()
 
@@ -291,11 +293,35 @@ class StoreFormTests(TestCase):
         self.assertFalse(form.is_valid())
         self.assertIn("name", form.errors)
 
-    def test_valid_with_name(self):
+    def test_valid_with_name_and_pickup_details(self):
+        form = StoreForm(
+            data={
+                "name": "Shop",
+                "niche": self.niche.id,
+                "pickup_address": "4 Tahrir Sq, Cairo",
+                "pickup_phone": "+20 100 123 4567",
+            },
+            require_name=True,
+        )
+        self.assertTrue(form.is_valid(), form.errors)
+
+    def test_pickup_address_and_phone_required_on_create(self):
         form = StoreForm(
             data={"name": "Shop", "niche": self.niche.id}, require_name=True
         )
-        self.assertTrue(form.is_valid(), form.errors)
+        self.assertFalse(form.is_valid())
+        self.assertIn("pickup_address", form.errors)
+        self.assertIn("pickup_phone", form.errors)
+
+    def test_form_initialises_from_existing_pickup_location(self):
+        store = make_store()
+        StorePickupLocation.objects.update_or_create(
+            store=store,
+            defaults={"address": "7 Nile St, Giza", "phone": "0111"},
+        )
+        form = StoreForm(instance=store)
+        self.assertEqual(form.initial["pickup_address"], "7 Nile St, Giza")
+        self.assertEqual(form.initial["pickup_phone"], "0111")
 
 
 class MembershipInvitationFormTests(TestCase):
@@ -475,12 +501,14 @@ class ShowStoreProductGridTests(TestCase):
         self.assertIn("$100.00", html)
         self.assertIn("25% off", html)
 
-    def test_missing_price_and_out_of_stock_are_labelled(self):
+    def test_out_of_stock_is_labelled(self):
+        # Issue 25: every product now has a required positive selling price,
+        # so only the out-of-stock label applies here.
         Product.objects.create(
-            store=self.store, category=self.category, name="Mystery", current_stock=0
+            store=self.store, category=self.category, name="Mystery",
+            selling_price=Decimal("10.00"), current_stock=0,
         )
         html = self.page().content.decode()
-        self.assertIn("Price unavailable", html)
         self.assertIn("Out of stock", html)
         self.assertNotIn("$None", html)
 
@@ -539,19 +567,39 @@ class CreateStoreViewTests(TestCase):
         self.assertEqual(resp.status_code, 200)
         self.assertTemplateUsed(resp, "merchant_interface/create_store.html")
 
-    def test_create_store_success_makes_owner_membership(self):
+    def test_create_store_success_makes_owner_membership_and_pickup_location(self):
         resp = self.client.post(
             reverse("create_store"),
             {
                 "create_store_btn": "1",
                 "store-name": "New Shop",
                 "store-niche": self.niche.id,
+                "store-pickup_address": "8 Market Lane, Cairo",
+                "store-pickup_phone": "+20 100 555 1234",
+                "store-pickup_notes": "Enter via the alley",
             },
         )
         store = Store.objects.get(name="New Shop")
         self.assertRedirects(resp, reverse("manage_store_invitations", args=[store.id]))
         membership = Membership.objects.get(user=self.user, store=store)
         self.assertEqual(membership.role, "owner")
+        location = StorePickupLocation.objects.get(store=store)
+        self.assertEqual(location.address, "8 Market Lane, Cairo")
+        self.assertEqual(location.phone, "+20 100 555 1234")
+        self.assertEqual(location.notes, "Enter via the alley")
+
+    def test_create_store_requires_pickup_address_and_phone(self):
+        resp = self.client.post(
+            reverse("create_store"),
+            {
+                "create_store_btn": "1",
+                "store-name": "No Address Shop",
+                "store-niche": self.niche.id,
+            },
+        )
+        self.assertEqual(resp.status_code, 200)
+        self.assertFalse(Store.objects.filter(name="No Address Shop").exists())
+        self.assertContains(resp, "Pickup address")
 
     def test_create_store_missing_niche_shows_error(self):
         resp = self.client.post(
@@ -756,7 +804,7 @@ class ManageStoreInvitationsViewTests(TestCase):
             status="pending",
         )
         self.client.force_login(self.owner)
-        resp = self.client.post(
+        self.client.post(
             reverse("manage_store_invitations", args=[self.store.id]),
             {
                 "send_invitation_btn": "1",
@@ -781,7 +829,7 @@ class ManageStoreInvitationsViewTests(TestCase):
             status="pending",
         )
         self.client.force_login(self.owner)
-        resp = self.client.post(
+        self.client.post(
             reverse("manage_store_invitations", args=[self.store.id]),
             {"cancel_invitation_btn": "1", "invitation_id": invitation.id},
         )
@@ -846,17 +894,33 @@ class EditStoreViewTests(TestCase):
         self.store.refresh_from_db()
         self.assertTrue(self.store.enabled)
 
-    def test_owner_can_update_store_details(self):
+    def test_owner_can_update_store_details_and_pickup_location(self):
         self.client.force_login(self.owner)
         resp = self.client.post(
             reverse("edit_store", args=[self.store.id]),
-            {"name": "Renamed Shop", "niche": self.store.niche_id},
+            {
+                "name": "Renamed Shop",
+                "niche": self.store.niche_id,
+                "pickup_address": "22 Cairo Tower St, Cairo",
+                "pickup_phone": "+20 100 999 8888",
+            },
         )
         self.store.refresh_from_db()
         self.assertEqual(self.store.name, "Renamed Shop")
-        self.assertRedirects(
-            resp, reverse("manage_store_invitations", args=[self.store.id])
+        location = StorePickupLocation.objects.get(store=self.store)
+        self.assertEqual(location.address, "22 Cairo Tower St, Cairo")
+        self.assertEqual(location.phone, "+20 100 999 8888")
+        self.assertRedirects(resp, reverse("manage_store_invitations", args=[self.store.id]))
+
+    def test_edit_form_prefills_pickup_location(self):
+        StorePickupLocation.objects.update_or_create(
+            store=self.store,
+            defaults={"address": "3 Garden City, Cairo", "phone": "01098765432"},
         )
+        self.client.force_login(self.owner)
+        resp = self.client.get(reverse("edit_store", args=[self.store.id]))
+        self.assertEqual(resp.context["form"].initial["pickup_address"], "3 Garden City, Cairo")
+        self.assertEqual(resp.context["form"].initial["pickup_phone"], "01098765432")
 
 
 class AllMyStoresViewTests(TestCase):
@@ -924,7 +988,7 @@ class EditMembershipViewTests(TestCase):
 
     def test_manager_cannot_promote_to_owner(self):
         self.client.force_login(self.manager)
-        resp = self.client.post(
+        self.client.post(
             reverse("edit_membership", args=[self.helper_m.id]),
             {"role": "owner", "wage_type": "salary", "wage": "1000"},
         )
@@ -1025,11 +1089,8 @@ class EditMembershipViewTests(TestCase):
         )
         self.assertTrue(form.is_valid(), form.errors)
 
-        factory_request = self.client
-        # Build a minimal request-like object isn't necessary here since
-        # the helper only needs `request.user` for messages/notification
-        # authorship; use Django's RequestFactory for a real request.
-        from django.contrib.auth.models import AnonymousUser
+        # Build a real request via RequestFactory (with messages storage) since
+        # the helper needs request.user for messages and notification authorship.
         from django.contrib.messages.storage.fallback import FallbackStorage
         from django.test import RequestFactory
 
@@ -1109,7 +1170,9 @@ class RemoveMembershipViewTests(TestCase):
         self.assertRedirects(
             resp, reverse("all_my_stores"), fetch_redirect_response=False
         )
-        self.assertFalse(Membership.objects.filter(id=self.helper_m.id).exists())
+        self.helper_m.refresh_from_db()
+        self.assertFalse(self.helper_m.is_active)
+        self.assertIsNotNone(self.helper_m.end_date)
 
     def test_non_owner_cannot_remove_others(self):
         other_helper = make_user("helper8")
@@ -1119,7 +1182,7 @@ class RemoveMembershipViewTests(TestCase):
         self.assertRedirects(
             resp, reverse("manage_store_invitations", args=[self.store.id])
         )
-        self.assertTrue(Membership.objects.filter(id=other_m.id).exists())
+        self.assertTrue(Membership.objects.filter(id=other_m.id, is_active=True).exists())
 
     def test_owner_can_remove_others(self):
         self.client.force_login(self.owner)
@@ -1127,24 +1190,26 @@ class RemoveMembershipViewTests(TestCase):
         self.assertRedirects(
             resp, reverse("manage_store_invitations", args=[self.store.id])
         )
-        self.assertFalse(Membership.objects.filter(id=self.helper_m.id).exists())
+        self.helper_m.refresh_from_db()
+        self.assertFalse(self.helper_m.is_active)
+        self.assertIsNotNone(self.helper_m.end_date)
 
     def test_last_owner_cannot_be_removed(self):
         self.client.force_login(self.owner)
-        resp = self.client.post(reverse("remove_membership", args=[self.owner_m.id]))
-        self.assertTrue(Membership.objects.filter(id=self.owner_m.id).exists())
+        self.client.post(reverse("remove_membership", args=[self.owner_m.id]))
+        self.assertTrue(Membership.objects.filter(id=self.owner_m.id, is_active=True).exists())
 
     def test_last_owner_leaving_self_is_blocked(self):
         self.client.force_login(self.owner)
         resp = self.client.post(reverse("remove_membership", args=[self.owner_m.id]))
         self.assertRedirects(resp, reverse("all_my_stores"))
-        self.assertTrue(Membership.objects.filter(id=self.owner_m.id).exists())
+        self.assertTrue(Membership.objects.filter(id=self.owner_m.id, is_active=True).exists())
 
     def test_get_request_rejected(self):
         self.client.force_login(self.owner)
         resp = self.client.get(reverse("remove_membership", args=[self.helper_m.id]))
         self.assertRedirects(resp, reverse("all_my_stores"))
-        self.assertTrue(Membership.objects.filter(id=self.helper_m.id).exists())
+        self.assertTrue(Membership.objects.filter(id=self.helper_m.id, is_active=True).exists())
 
     def test_removal_notifies_removed_user(self):
         self.client.force_login(self.owner)
@@ -1177,6 +1242,9 @@ class MyJobInvitationsViewTests(TestCase):
             role="helper",
             status="pending",
         )
+        EmailAddress.objects.create(
+            user=self.invitee, email=self.invitee.email, verified=True, primary=True
+        )
         self.client.force_login(self.invitee)
         resp = self.client.post(
             reverse("my_job_invitations"),
@@ -1204,6 +1272,9 @@ class MyJobInvitationsViewTests(TestCase):
             role="helper",
             status="pending",
         )
+        EmailAddress.objects.create(
+            user=self.invitee, email=self.invitee.email, verified=True, primary=True
+        )
         self.client.force_login(self.invitee)
         self.client.post(
             reverse("my_job_invitations"),
@@ -1226,6 +1297,9 @@ class MyJobInvitationsViewTests(TestCase):
             store=self.store,
             role="manager",
             status="pending",
+        )
+        EmailAddress.objects.create(
+            user=self.invitee, email=self.invitee.email, verified=True, primary=True
         )
         self.client.force_login(self.invitee)
         self.client.post(

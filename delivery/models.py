@@ -1,5 +1,6 @@
 import secrets
 from datetime import timedelta
+from decimal import Decimal
 
 from django.conf import settings
 from django.db import models
@@ -28,8 +29,20 @@ COD_REFUSAL_WINDOW = timedelta(days=90)
 RETURN_PICKUP_FEE = COURIER_TRIP_FEE
 RETURN_DROPOFF_FEE = COURIER_TRIP_FEE
 
+# Issues 16-18: proof of a failed delivery, staff visibility of unusual
+# failure rates, and limited reschedules of a failed return pickup.
+FAIL_PROOF_MIN_MINUTES = 15
+FAIL_PROOF_CONTACT_ATTEMPTS = 2
+FAILURE_RATE_WINDOW = timedelta(days=30)
+FAILURE_RATE_MIN_MISSIONS = 3
+FAILURE_RATE_THRESHOLD = Decimal("0.30")
+FAILURE_DISPUTE_WINDOW = timedelta(days=14)
+MAX_RETURN_PICKUP_RESCHEDULES = 2
+RETURN_RESCHEDULE_DELAY = timedelta(hours=2)
+
 # Mission kinds that are part of a return, not of an outgoing order.
-RETURN_KINDS = ("return_pickup", "return_dropoff")
+# return_to_store is the trip back to the merchant after a failed redelivery.
+RETURN_KINDS = ("return_pickup", "return_dropoff", "return_to_store")
 # An undelivered parcel going back to the merchant.
 FAILED_RETURN_KIND = "failed_return"
 # Kinds where a courier holding the goods keeps the mission past its deadline,
@@ -84,6 +97,9 @@ class DeliveryMission(models.Model):
                      the returned units for inspection.
     RETURN_DROPOFF = merchant -> customer, for a return the merchant
                      rejected. The customer pays the re-delivery fee in cash.
+    RETURN_TO_STORE = courier -> merchant, when a RETURN_DROPOFF failed: the
+                     item goes back to the store, which owns it, and the
+                     re-delivery fee is waived.
     FAILED_RETURN  = courier -> merchant, one per store, when a dropoff was
                      refused or the shopper couldn't be reached.
 
@@ -96,6 +112,7 @@ class DeliveryMission(models.Model):
         ("dropoff", "Warehouse → Shopper"),
         ("return_pickup", "Return: Customer → Merchant"),
         ("return_dropoff", "Return: Merchant → Customer"),
+        ("return_to_store", "Return: Back to Merchant"),
         ("failed_return", "Undelivered: Back to Merchant"),
     )
     STATUS_CHOICES = (
@@ -105,7 +122,7 @@ class DeliveryMission(models.Model):
         ("failed", "Failed"),
     )
 
-    kind = models.CharField(max_length=14, choices=KIND_CHOICES)
+    kind = models.CharField(max_length=20, choices=KIND_CHOICES)
     status = models.CharField(max_length=10, choices=STATUS_CHOICES, default="open")
     order = models.ForeignKey(
         Order, on_delete=models.CASCADE, related_name="delivery_missions"
@@ -140,6 +157,12 @@ class DeliveryMission(models.Model):
     pickup_contact = models.CharField(max_length=160, blank=True)
     dropoff_address = models.CharField(max_length=255)
     dropoff_contact = models.CharField(max_length=160, blank=True)
+    # Validated at checkout, snapshotted here so a courier holding the mission
+    # can reach the shopper. Never shown in the work pool, to staff, or to
+    # other couriers — only the courier with an active claim sees it.
+    customer_phone = models.CharField(max_length=20, blank=True)
+    # Where staff confirmed a picked-up parcel is when reassigning it (17).
+    parcel_location = models.CharField(max_length=255, blank=True)
     items_snapshot = models.JSONField(default=list)
 
     fee = models.DecimalField(max_digits=8, decimal_places=2)
@@ -177,13 +200,20 @@ class DeliveryMission(models.Model):
             ),
             models.UniqueConstraint(
                 fields=["return_request"],
-                condition=models.Q(kind="return_pickup") & ~models.Q(status="cancelled"),
+                condition=models.Q(kind="return_pickup")
+                & ~models.Q(status__in=["cancelled", "failed"]),
                 name="one_live_return_pickup_per_return",
             ),
             models.UniqueConstraint(
                 fields=["return_request"],
                 condition=models.Q(kind="return_dropoff") & ~models.Q(status="cancelled"),
                 name="one_live_return_dropoff_per_return",
+            ),
+            models.UniqueConstraint(
+                fields=["return_request"],
+                condition=models.Q(kind="return_to_store")
+                & ~models.Q(status="cancelled"),
+                name="one_live_return_to_store_per_return",
             ),
         ]
 
@@ -237,6 +267,14 @@ class DeliveryClaim(models.Model):
     fee_earned = models.DecimalField(
         max_digits=8, decimal_places=2, null=True, blank=True
     )
+    # Once a picked-up claim passes its deadline, staff and the courier are
+    # flagged (17); this stamps that notification so it happens only once.
+    flagged_overdue_at = models.DateTimeField(null=True, blank=True)
+    # Staff's confirmation of where the parcel is when reassigning (17).
+    parcel_location = models.CharField(max_length=255, blank=True)
+    reassigned_by = models.ForeignKey(
+        User, on_delete=models.SET_NULL, null=True, blank=True, related_name="+"
+    )
 
     class Meta:
         ordering = ["-claimed_at"]
@@ -267,12 +305,24 @@ class DeliveryClaim(models.Model):
 
 
 class DeliveryFailure(models.Model):
-    """One cash-on-delivery parcel the courier couldn't hand over."""
+    """One cash-on-delivery parcel the courier couldn't hand over, with the
+    proof that backs it up and the customer's right to dispute it (16)."""
 
     REFUSED = "refused"
     REASON_CHOICES = (
         (REFUSED, "Customer refused the parcel"),
         ("unreachable", "Couldn't reach the customer"),
+    )
+    EVIDENCE_CHOICES = (
+        ("time", "Minimum time since pickup elapsed"),
+        ("contact_attempts", "Logged contact attempts"),
+        ("customer_confirmation", "Customer confirmation"),
+    )
+    DISPUTE_CHOICES = (
+        ("none", "Not disputed"),
+        ("disputed", "Disputed — awaiting staff decision"),
+        ("upheld", "Dispute upheld — refusal counts"),
+        ("overturned", "Overturned — refusal does not count"),
     )
 
     order = models.OneToOneField(
@@ -285,9 +335,23 @@ class DeliveryFailure(models.Model):
         User, on_delete=models.SET_NULL, null=True, related_name="+"
     )
     reason = models.CharField(max_length=12, choices=REASON_CHOICES)
+    evidence = models.CharField(max_length=22, choices=EVIDENCE_CHOICES, default="time")
     note = models.CharField(max_length=255, blank=True)
     # Set by staff when a refusal shouldn't count against the customer.
     forgiven = models.BooleanField(default=False)
+    dispute_status = models.CharField(
+        max_length=12, choices=DISPUTE_CHOICES, default="none"
+    )
+    dispute_note = models.CharField(max_length=500, blank=True)
+    dispute_decided_by = models.ForeignKey(
+        User,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="decided_delivery_disputes",
+    )
+    dispute_decided_at = models.DateTimeField(null=True, blank=True)
+    dispute_response = models.CharField(max_length=500, blank=True)
     created_at = models.DateTimeField(auto_now_add=True)
 
     class Meta:
@@ -295,3 +359,66 @@ class DeliveryFailure(models.Model):
 
     def __str__(self):
         return f"Order #{self.order_id}: {self.get_reason_display()}"
+
+    @property
+    def pending_dispute(self):
+        return self.dispute_status == "disputed"
+
+    @property
+    def counts_toward_cod_block(self):
+        """Disputed and overturned refusals don't count until staff decides."""
+        return (
+            self.reason == self.REFUSED
+            and not self.forgiven
+            and self.dispute_status in ("none", "upheld")
+        )
+
+
+class DeliveryContactAttempt(models.Model):
+    """A logged attempt by the courier to reach the shopper before failing."""
+
+    METHOD_CHOICES = (
+        ("call", "Phone call"),
+        ("sms", "Text message"),
+        ("in_person", "At the door"),
+    )
+
+    claim = models.ForeignKey(
+        DeliveryClaim, on_delete=models.CASCADE, related_name="contact_attempts"
+    )
+    failure = models.ForeignKey(
+        DeliveryFailure,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="contact_attempts",
+    )
+    courier = models.ForeignKey(
+        User, on_delete=models.SET_NULL, null=True, related_name="+"
+    )
+    method = models.CharField(max_length=10, choices=METHOD_CHOICES)
+    note = models.CharField(max_length=255, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ["created_at"]
+
+    def __str__(self):
+        return f"Claim #{self.claim_id}: {self.get_method_display()}"
+
+
+class CustomerFailureConfirmation(models.Model):
+    """The shopper confirms on their order tracking page that they refused or
+    couldn't be reached, so the courier has customer-confirmed proof (16)."""
+
+    order = models.OneToOneField(
+        Order, on_delete=models.CASCADE, related_name="failure_confirmation"
+    )
+    customer = models.ForeignKey(
+        User, on_delete=models.CASCADE, related_name="failure_confirmations"
+    )
+    note = models.CharField(max_length=500, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    def __str__(self):
+        return f"Customer confirmation for order #{self.order_id}"

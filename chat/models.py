@@ -2,6 +2,7 @@ import os
 
 from django.conf import settings
 from django.db import models
+from django.urls import reverse
 from django.db.models import F, Q
 from django.utils import timezone
 
@@ -171,6 +172,14 @@ class DirectMessageAttachment(BaseAttachment):
     )
     file = models.FileField(upload_to=direct_attachment_path)
 
+    @property
+    def download_url(self):
+        """Permission-checked download endpoint (never raw MEDIA_URL)."""
+        return reverse("chat:download_direct_attachment", args=[self.pk])
+
+    def get_absolute_url(self):
+        return self.download_url
+
 
 # ---------------------------------------------------------------------------
 # Store-wide announcements - only owners/managers post, all store members read
@@ -211,3 +220,11 @@ class AnnouncementAttachment(BaseAttachment):
         Announcement, on_delete=models.CASCADE, related_name="attachments"
     )
     file = models.FileField(upload_to=announcement_attachment_path)
+
+    @property
+    def download_url(self):
+        """Permission-checked download endpoint (never raw MEDIA_URL)."""
+        return reverse("chat:download_announcement_attachment", args=[self.pk])
+
+    def get_absolute_url(self):
+        return self.download_url

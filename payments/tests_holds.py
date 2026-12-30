@@ -49,9 +49,13 @@ class EarningsHoldTests(ReturnsTestCase):
         self.assertEqual(services.wallet_balance(self.owner), D("0.00"))
         self.assertEqual(self.treasury(self.store).balance, D("90.00"))
 
-    def test_cleared_money_is_paid_out(self):
+    def test_cleared_money_is_paid_out_once_the_month_finishes(self):
         self.age(15)
-        services.run_payroll_now()
+        # An unfinished month is never paid early; once it ends the cleared
+        # money goes out in full.
+        self.assertEqual(services.run_payroll_now(), 0)
+        self.assertEqual(services.wallet_balance(self.owner), D("0.00"))
+        services.run_payroll_now(now=timezone.now() + timedelta(days=40))
         self.assertEqual(services.wallet_balance(self.owner), D("90.00"))
 
     def test_a_pending_return_keeps_its_value_held_after_the_window(self):

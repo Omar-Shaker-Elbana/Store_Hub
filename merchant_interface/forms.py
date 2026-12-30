@@ -1,11 +1,57 @@
 from django import forms
 from django.db.models import Sum
 
-from .models import (Membership, MembershipInvitation, Niche, Store,
+from delivery.models import StorePickupLocation
+
+from .models import (Membership, MembershipInvitation, Store,
                      SuggestedNiche)
 
 
 class StoreForm(forms.ModelForm):
+    """Store details plus the merchant's courier pickup address/phone.
+
+    `Store` has no address field of its own: the pickup point lives in
+    `delivery.StorePickupLocation`, so this form reads and writes it alongside
+    the store fields.
+    """
+
+    pickup_address = forms.CharField(
+        max_length=255,
+        required=False,
+        label="Pickup address",
+        help_text="Where couriers collect your orders to take to the warehouse.",
+    )
+    pickup_phone = forms.CharField(
+        max_length=32,
+        required=False,
+        label="Pickup phone",
+        help_text="A number couriers can call when collecting your orders.",
+    )
+    pickup_notes = forms.CharField(
+        max_length=255,
+        required=False,
+        label="Pickup notes",
+        help_text="Optional directions for couriers (e.g. back entrance).",
+    )
+
+    max_staff_salary = forms.DecimalField(
+        max_digits=10,
+        decimal_places=2,
+        min_value=0,
+        required=False,
+        label="Maximum staff salary ($)",
+        help_text="Managers cannot offer a salary above this without owner approval.",
+    )
+    max_staff_commission = forms.DecimalField(
+        max_digits=5,
+        decimal_places=2,
+        min_value=0,
+        max_value=100,
+        required=False,
+        label="Maximum staff commission (%)",
+        help_text="Managers cannot offer a higher per-order commission without owner approval.",
+    )
+
     class Meta:
         model = Store
         fields = [
@@ -15,14 +61,65 @@ class StoreForm(forms.ModelForm):
             "main_picture",
             "cover_picture",
             "nationality",
+            "max_staff_salary",
+            "max_staff_commission",
         ]
 
     def __init__(self, *args, require_name=False, **kwargs):
-        
         super().__init__(*args, **kwargs)
         self.fields["niche"].empty_label = "Select a niche"
+        location = (
+            StorePickupLocation.objects.filter(store_id=self.instance.pk).first()
+            if self.instance and self.instance.pk
+            else None
+        )
+        if location and not self.is_bound:
+            self.initial.update(
+                pickup_address=location.address,
+                pickup_phone=location.phone,
+                pickup_notes=location.notes,
+            )
         if require_name:
             self.fields["name"].required = True
+            self.fields["pickup_address"].required = True
+            self.fields["pickup_phone"].required = True
+
+    def clean_pickup_address(self):
+        return (self.cleaned_data.get("pickup_address") or "").strip()
+
+    def clean_pickup_phone(self):
+        return (self.cleaned_data.get("pickup_phone") or "").strip()
+
+    def clean_max_staff_salary(self):
+        value = self.cleaned_data.get("max_staff_salary")
+        return value if value is not None else Store._meta.get_field("max_staff_salary").default
+
+    def clean_max_staff_commission(self):
+        value = self.cleaned_data.get("max_staff_commission")
+        return (
+            value
+            if value is not None
+            else Store._meta.get_field("max_staff_commission").default
+        )
+
+    def save(self, commit=True):
+        store = super().save(commit=commit)
+        if commit and any(
+            self.add_prefix(field) in self.data
+            for field in ("pickup_address", "pickup_phone", "pickup_notes")
+        ):
+            address = self.cleaned_data.get("pickup_address") or ""
+            if address:
+                location, _ = StorePickupLocation.objects.get_or_create(
+                    store=store, defaults={"address": address}
+                )
+                location.address = address
+                location.phone = self.cleaned_data.get("pickup_phone") or ""
+                location.notes = self.cleaned_data.get("pickup_notes") or ""
+                location.save()
+            else:
+                StorePickupLocation.objects.filter(store=store).delete()
+        return store
 
 
 class MembershipInvitationForm(forms.ModelForm):
@@ -61,6 +158,33 @@ class MembershipInvitationForm(forms.ModelForm):
                     )
         elif wage_type == "percentage" and (wage is None or wage > 100):
             self.add_error("wage", "Percentage wage must be between 0 and 100.")
+
+        # Managers may only propose pay within the owner-set ceilings; they
+        # also need an owner's approval in the view.
+        if (
+            self.inviter_membership is not None
+            and self.inviter_membership.role == "manager"
+            and wage is not None
+            and role != "owner"
+        ):
+            store = self.inviter_membership.store
+            if wage_type == "salary" and wage > store.max_staff_salary:
+                self.add_error(
+                    "wage",
+                    f"Salary cannot exceed the owner's limit of "
+                    f"${store.max_staff_salary:.2f}. Ask an owner to raise the "
+                    "limit or approve a higher salary.",
+                )
+            elif (
+                wage_type == "percentage"
+                and wage > store.max_staff_commission
+            ):
+                self.add_error(
+                    "wage",
+                    f"Commission cannot exceed the owner's limit of "
+                    f"{store.max_staff_commission}%. Ask an owner to approve "
+                    "a higher commission.",
+                )
 
         return cleaned_data
 
@@ -125,7 +249,7 @@ class MembershipForm(forms.ModelForm):
                         exclude_pks.append(self.requester_membership.pk)
                     other_owned = (
                         Membership.objects.filter(
-                            store=self.target_membership.store, role="owner"
+                            store=self.target_membership.store, role="owner", is_active=True
                         )
                         .exclude(pk__in=exclude_pks)
                         .aggregate(total=Sum("wage"))["total"]
@@ -139,6 +263,30 @@ class MembershipForm(forms.ModelForm):
                         )
         elif wage_type == "percentage" and (wage is None or wage > 100):
             self.add_error("wage", "Percentage wage must be between 0 and 100.")
+
+        # A manager's proposed raise/promotion stays inside owner-set pay
+        # limits and still requires an owner's approval to take effect.
+        if (
+            self.requester_membership is not None
+            and self.requester_membership.role == "manager"
+            and wage is not None
+            and role != "owner"
+        ):
+            store = self.requester_membership.store
+            if wage_type == "salary" and wage > store.max_staff_salary:
+                self.add_error(
+                    "wage",
+                    f"Salary cannot exceed the owner's limit of "
+                    f"${store.max_staff_salary:.2f}. Ask an owner to approve a "
+                    "higher salary.",
+                )
+            elif wage_type == "percentage" and wage > store.max_staff_commission:
+                self.add_error(
+                    "wage",
+                    f"Commission cannot exceed the owner's limit of "
+                    f"{store.max_staff_commission}%. Ask an owner to approve "
+                    "a higher commission.",
+                )
 
         return cleaned_data
 

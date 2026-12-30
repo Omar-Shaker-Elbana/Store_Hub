@@ -143,6 +143,7 @@
     <img src="{% static 'landing/imgs/logo.png' %}" alt="StoreHub logo">
   </a>
   <div class="nav-links">
+    <a href="{% url 'notifications' %}">Notifications{% if unread_notification_count %} <span style="background:var(--danger,#ef4444);color:#fff;font-size:11px;font-weight:700;border-radius:999px;padding:2px 7px;line-height:1.4">{{ unread_notification_count }}</span>{% endif %}</a>
     <a href="{% url 'home' %}">Home</a>
     <a href="{% url 'shopper_interface:cart' %}">Cart</a>
     <a href="{% url 'profile' %}">Profile</a>
@@ -186,6 +187,13 @@
           <div class="field-errors">{{ order_form.shipping_address.errors.0 }}</div>
         {% endif %}
 
+        <h3>Phone number</h3>
+        <p class="head-sub" style="margin:0 0 10px">Only the courier delivering your order can see this number.</p>
+        <input type="tel" class="address-input" id="customer_phone" name="customer_phone" placeholder="01xxxxxxxxx" autocomplete="tel" maxlength="20" required value="{{ order_form.customer_phone.value|default:"" }}">
+        {% if order_form.customer_phone.errors %}
+          <div class="field-errors">{{ order_form.customer_phone.errors.0 }}</div>
+        {% endif %}
+
         <h3>Payment method</h3>
         <div class="payment-options">
           {% for choice in order_form.payment_type %}
@@ -198,6 +206,15 @@
         {% if order_form.payment_type.errors %}
           <div class="field-errors">{{ order_form.payment_type.errors.0 }}</div>
         {% endif %}
+
+        {% if wallet_balance > 0 %}
+          <h3>Wallet balance</h3>
+          <label class="payment-option" style="margin-bottom:0">
+            {{ order_form.use_wallet }}
+            <span>Apply ${{ wallet_balance|floatformat:2 }} from my wallet (up to ${{ wallet_applied|floatformat:2 }} on this order)</span>
+          </label>
+        {% endif %}
+        <p class="head-sub" style="margin:10px 0 0">{{ wallet_checkout_rule }}</p>
       </div>
     </form>
 
@@ -218,7 +235,7 @@
               <span>Qty {{ item.quantity }}</span>
             </div>
             <div class="order-item-price">
-              ${{ item.product.discounted_price|default:item.product.selling_price|floatformat:2 }}
+              ${{ item.product.effective_price|default_if_none:0|floatformat:2 }}
             </div>
           </div>
         {% endfor %}
@@ -228,8 +245,13 @@
       <div class="summary-row"><span>Subtotal</span><span>${{ subtotal|floatformat:2 }}</span></div>
       <div class="summary-row"><span>Delivery</span><span>{% if shipping_fee %}${{ shipping_fee|floatformat:2 }}{% else %}Free{% endif %}</span></div>
       {% if shipping_fee %}<div class="delivery-hint">Add ${{ free_delivery_gap|floatformat:2 }} more for free delivery.</div>{% endif %}
+      {% if wallet_applied > 0 %}
+        <div class="summary-row"><span>Wallet balance (if applied)</span><span>-${{ wallet_applied|floatformat:2 }}</span></div>
+        <div class="summary-row"><span>Cash on delivery (if applied)</span><span>${{ cash_due|floatformat:2 }}</span></div>
+      {% endif %}
       <div class="summary-divider"></div>
       <div class="summary-total"><span>Total</span><span>${{ total|floatformat:2 }}</span></div>
+      <p class="head-sub" style="font-size:12px;margin:12px 0 0">{{ delivery_fee_refund_rule }}</p>
 
       <button type="submit" form="checkout-form" class="btn-primary" id="place-order-btn"{% if cod_blocked %} disabled style="opacity:.5;cursor:not-allowed"{% endif %}>
         Place Order

@@ -176,6 +176,7 @@
     <img src="{% static 'landing/imgs/logo.png' %}" alt="StoreHub logo">
   </a>
   <div class="nav-links">
+    <a href="{% url 'notifications' %}">Notifications{% if unread_notification_count %} <span style="background:var(--danger,#ef4444);color:#fff;font-size:11px;font-weight:700;border-radius:999px;padding:2px 7px;line-height:1.4">{{ unread_notification_count }}</span>{% endif %}</a>
     <a href="{% url 'home' %}">Home</a>
     <a href="{% url 'view_product' product.id %}">Back to product</a>
   </div>

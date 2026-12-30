@@ -1,0 +1,44 @@
+name: Scheduled payroll
+
+on:
+  schedule:
+    - cron: "15 2 * * *" # 02:15 UTC daily; pays finished months only
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  run-payroll:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Set up Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Run scheduled payroll job
+        env:
+          SECRET_KEY: ${{ secrets.SECRET_KEY }}
+          DEBUG: "False"
+          ALLOWED_HOSTS: ${{ vars.ALLOWED_HOSTS }}
+          POSTGRES_DB: ${{ secrets.POSTGRES_DB }}
+          POSTGRES_USER: ${{ secrets.POSTGRES_USER }}
+          POSTGRES_PASSWORD: ${{ secrets.POSTGRES_PASSWORD }}
+          POSTGRES_HOST: ${{ vars.POSTGRES_HOST }}
+          POSTGRES_PORT: ${{ vars.POSTGRES_PORT || '5432' }}
+        run: |
+          if [ -z "$POSTGRES_DB" ] || [ -z "$SECRET_KEY" ]; then
+            echo "Production POSTGRES_DB / SECRET_KEY secrets are not configured; skipping scheduled payroll."
+            exit 0
+          fi
+          python manage.py run_payroll

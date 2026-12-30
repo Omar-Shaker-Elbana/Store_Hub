@@ -12,7 +12,7 @@ from products.models import Product
 from shopper_interface.models import Cart, CartItem
 
 from . import services
-from .models import DeliveryClaim, DeliveryFailure, DeliveryMission
+from .models import DeliveryClaim, DeliveryFailure
 from .tests import DeliveryTestCase, make_product, make_store, make_user, messages_of, notes_for
 
 
@@ -21,12 +21,18 @@ class FailedDeliveryTests(DeliveryTestCase):
         order, sos, dropoff = self.order_at_warehouse(stores)
         claim = self.claim(dropoff, self.courier2)
         self.pick_up(claim, self.courier2)
+        # Enough time has passed for time-based proof of a failed delivery (16).
+        DeliveryClaim.objects.filter(pk=claim.pk).update(
+            picked_up_at=timezone.now() - timedelta(minutes=20)
+        )
+        claim.refresh_from_db()
         return order, sos, claim
 
-    def report(self, claim, reason="refused", courier=None):
+    def report(self, claim, reason="refused", courier=None, evidence="time"):
         self.client.force_login(courier or self.courier2)
         return self.client.post(
-            reverse("delivery:fail_claim", args=[claim.pk]), {"reason": reason}
+            reverse("delivery:fail_claim", args=[claim.pk]),
+            {"reason": reason, "evidence": evidence},
         )
 
     def backs(self, order):
@@ -109,7 +115,11 @@ class FailedDeliveryTests(DeliveryTestCase):
         self.client.force_login(shopper)
         return self.client.post(
             reverse("place_order"),
-            {"shipping_address": "1 St, Cairo, Egypt", "payment_type": "cash"},
+            {
+                "shipping_address": "1 St, Cairo, Egypt",
+                "customer_phone": "01012345678",
+                "payment_type": "cash",
+            },
         )
 
     def fail_one(self, reason):

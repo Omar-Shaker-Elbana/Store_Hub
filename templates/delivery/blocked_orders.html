@@ -1,0 +1,49 @@
+{% extends "payments/_base.html" %}
+{% block title %}Blocked orders — no active warehouse{% endblock %}
+
+{% block nav %}
+  <a href="{% url 'payments:platform' %}">Platform</a>
+  <a href="{% url 'payments:courier_cash' %}">Courier Cash</a>
+  <a href="{% url 'returns:appeals' %}">Appeals</a>
+  <a href="{% url 'delivery:failure_rates' %}">Delivery Risks</a>
+  <a href="{% url 'delivery:overdue_claims' %}">Overdue Parcels</a>
+  <a href="{% url 'delivery:blocked_orders' %}" class="active">Blocked Orders</a>
+  <a href="{% url 'admin:index' %}">Admin</a>
+{% endblock %}
+
+{% block content %}
+  <div class="page-head">
+    <h1>Orders blocked by a missing warehouse</h1>
+    <p class="head-sub">No active warehouse means no pickup or dropoff missions can be dispatched. Every blocked order is listed here and in your staff notifications. Add or reactivate a warehouse in Admin and the missions are created automatically.</p>
+  </div>
+
+  {% if alert %}
+    <div class="card" style="border-left:4px solid #ef4444;background:#fef2f2;color:#991b1b">
+      <strong>{{ alert }}</strong>
+    </div>
+  {% endif %}
+
+  <div class="card">
+    {% if blocked %}
+      <div class="table-scroll">
+        <table>
+          <thead>
+            <tr><th>Order</th><th>Shopper</th><th>Store order(s)</th><th>Blocked stage</th></tr>
+          </thead>
+          <tbody>
+            {% for row in blocked %}
+              <tr>
+                <td>#{{ row.order.pk }}</td>
+                <td>{{ row.order.user }}</td>
+                <td>{% for so in row.store_orders %}#{{ so.pk }} ({{ so.store.name }}){% if not forloop.last %}, {% endif %}{% endfor %}</td>
+                <td>{{ row.stage }}</td>
+              </tr>
+            {% endfor %}
+          </tbody>
+        </table>
+      </div>
+    {% else %}
+      <p class="empty-row">No orders are blocked — courier missions can be dispatched normally.</p>
+    {% endif %}
+  </div>
+{% endblock %}

@@ -18,7 +18,7 @@ from django.utils import timezone
 
 import delivery.tests as dt
 from delivery import services as delivery_services
-from delivery.models import DeliveryClaim, DeliveryMission, StorePickupLocation
+from delivery.models import DeliveryMission, StorePickupLocation
 from merchant_interface.models import Membership
 from notifications.models import Notification
 from orders.models import Order, StoreOrder
@@ -116,8 +116,9 @@ class ReturnsTestCase(dt.DeliveryTestCase):
 class FileReturnTests(ReturnsTestCase):
     def test_filing_creates_a_return_and_a_pickup_mission(self):
         order, so, item = self.delivered()
-        StorePickupLocation.objects.create(
-            store=so.store, address="5 Market St, Giza, Egypt", phone="0111"
+        StorePickupLocation.objects.update_or_create(
+            store=so.store,
+            defaults={"address": "5 Market St, Giza, Egypt", "phone": "0111"},
         )
         ret = self.file(item, 1)
 
@@ -496,8 +497,8 @@ class AcceptedReturnTests(ReturnsTestCase):
 
     def test_a_sale_made_at_one_percent_is_reversed_at_one_percent(self):
         order, so, item = self.delivered(qty=2, price=Decimal("50.00"))
-        # sold before the commission changed
-        LedgerEntry.objects.filter(order_id=order.pk).filter(kind__in=("platform_fee", "sale")).delete()
+        # sold before the commission changed (ledger rows are append-only:
+        # keep them and move the store's historical rate/balance only)
         StoreOrder.objects.filter(pk=so.pk).update(commission_rate=Decimal("0.01"))
         Account.objects.filter(pk=self.treasury(so.store).pk).update(balance=Decimal("99.00"))
         ret = self.file(item, 1)
@@ -879,7 +880,7 @@ class ReturnViewTests(ReturnsTestCase):
 
     def test_store_pool_is_forbidden_to_non_staff(self):
         _, so, _ = self.delivered()
-        owner = self.make_staff(so.store, "owner")
+        self.make_staff(so.store, "owner")
         for user in (dt.make_user("outsider"), self.shopper):
             self.client.force_login(user)
             self.assertEqual(

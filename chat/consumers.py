@@ -57,6 +57,21 @@ class DirectChatConsumer(AsyncWebsocketConsumer):
         if not isinstance(data, dict):
             return
 
+        # A membership can end or an invitation can be revoked while this
+        # socket is still open; refuse any further sends (22).
+        if not await self._can_access_conversation():
+            await self.send(
+                text_data=json.dumps(
+                    {
+                        "type": "error",
+                        "code": 403,
+                        "error": "You can no longer send messages: your shared store or invitation has ended.",
+                    }
+                )
+            )
+            await self.close(code=4003)
+            return
+
         event_type = data.get("type", "message")
 
         if event_type == "message":

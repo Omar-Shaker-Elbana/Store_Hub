@@ -67,6 +67,9 @@ def serialize_return(ret, *, include_missions=False):
         "reason": ret.reason,
         "reason_code": ret.reason_code,
         "reason_label": ret.get_reason_code_display(),
+        "received_product_id": ret.received_product_id,
+        "received_product_name": ret.received_product_name,
+        "received_quantity": ret.received_quantity,
         "seller_at_fault": ret.seller_at_fault,
         "fee_deducted": _money(ret.fee_deducted),
         "can_appeal": ret.can_appeal,
@@ -230,6 +233,7 @@ def inspection_pool(request, store_id):
             ).order_by("decided_at")
             if r.status == "appealed" or r.can_appeal
         ]
+        store_products = store.products.filter(is_active=True).order_by("name")
         return render(
             request,
             "returns/pool.html",
@@ -240,6 +244,7 @@ def inspection_pool(request, store_id):
                 "incoming": services.incoming_returns(store),
                 "held": held,
                 "trip_fee": RETURN_PICKUP_CHARGE,
+                "store_products": store_products,
             },
         )
     return _ok(
@@ -283,6 +288,9 @@ def finish_inspection(request, claim_id):
         accepted=decision != "rejected",
         no_fault=decision == "accepted_no_fault",
         note=request.POST.get("note", ""),
+        received_product_id=request.POST.get("received_product_id") or None,
+        received_product_name=request.POST.get("received_product_name", ""),
+        received_quantity=request.POST.get("received_quantity") or None,
     )
     if _wants_html(request):
         return _done(request, error, "Inspection recorded.", *back)
@@ -335,7 +343,7 @@ def store_returns(request, store_id):
     store = get_object_or_404(Store, pk=store_id)
     from merchant_interface.models import Membership
 
-    membership = Membership.objects.filter(user=request.user, store=store).first()
+    membership = Membership.objects.filter(user=request.user, store=store, is_active=True).first()
     if not membership or membership.role not in ("owner", "manager"):
         return _deny(request, "You don't have permission to view this.", 403)
     services.release_expired_claims(store=store)

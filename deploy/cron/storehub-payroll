@@ -1,0 +1,4 @@
+# Install into /etc/cron.d/storehub-payroll (adjust user/path for your server).
+# Pays salaries and owner profit shares for finished months. Running twice
+# never pays the same store-month twice.
+15 2 * * * root cd /srv/storehub && /srv/storehub/venv/bin/python manage.py run_payroll >> /var/log/storehub-payroll.log 2>&1

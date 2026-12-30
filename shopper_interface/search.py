@@ -14,13 +14,17 @@ def _reorder_mixed(page_slice):
     product_ids = [oid for otype, oid in page_slice if otype == "product"]
     store_ids = [oid for otype, oid in page_slice if otype == "store"]
 
+    # Always re-check live availability when rehydrating cached ids (24): a
+    # product deactivated or a store disabled after caching must not appear.
     products_by_id = {
         p.id: p
-        for p in Product.objects.filter(id__in=product_ids).select_related(
+        for p in Product.available.filter(id__in=product_ids).select_related(
             "category", "store"
         )
     }
-    stores_by_id = {s.id: s for s in Store.objects.filter(id__in=store_ids)}
+    stores_by_id = {
+        s.id: s for s in Store.objects.filter(id__in=store_ids, enabled=True)
+    }
 
     results = []
     for otype, oid in page_slice:
@@ -68,7 +72,9 @@ def _interleave_by_ratio(primary_items, secondary_items, ratio):
 def search_products(query, limit=SEARCH_POOL_SIZE):
     """Product matches ranked by name-starts-with first, then by sales."""
     return (
-        Product.active.filter(Q(name__icontains=query) | Q(description__icontains=query))
+        Product.available.filter(
+            Q(name__icontains=query) | Q(description__icontains=query)
+        )
         .annotate(
             starts_with_query=Case(
                 When(name__istartswith=query, then=0),

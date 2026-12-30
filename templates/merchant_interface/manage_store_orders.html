@@ -1,0 +1,186 @@
+{% load static %}
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>{{ store.name }} Orders | StoreHub</title>
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<link rel="shortcut icon" href="{% static 'landing/imgs/favicon.png' %}" type="image/x-icon">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Poppins:wght@500;600;700;800&family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
+<style>
+  :root{
+    --bg:#f8fafc; --surface:#ffffff; --text:#1e293b; --muted:#64748b;
+    --border:#e2e8f0; --accent:#1a49aa; --accent-light:#eef3fd; --accent-2:#3b6fe0;
+    --orange:#ff9922; --danger:#ef4444; --danger-light:#fef2f2;
+    --success:#16a34a; --success-light:#f0fdf4;
+    --radius:16px; --radius-sm:10px;
+    --shadow:0 4px 20px rgba(30,41,59,0.06);
+    --shadow-lg:0 12px 40px rgba(26,73,170,0.14);
+  }
+  *{box-sizing:border-box}
+  body{margin:0;background:var(--bg);color:var(--text);font-family:'Inter',system-ui,-apple-system,sans-serif;padding-bottom:60px}
+  h1,h2,h3,h4{font-family:'Poppins',sans-serif;margin:0}
+  nav{position:sticky;top:0;z-index:20;background:rgba(255,255,255,.92);backdrop-filter:blur(12px);border-bottom:1px solid var(--border);padding:14px 34px;display:flex;align-items:center;justify-content:space-between;gap:24px}
+  .brand img{height:34px;display:block}
+  .nav-links{display:flex;align-items:center;gap:26px}
+  .nav-links a{color:var(--muted);font-weight:600;font-size:14.5px;text-decoration:none;display:flex;align-items:center;gap:6px;transition:color .2s}
+  .nav-links a:hover,.nav-links a.active{color:var(--accent)}
+  .badge{background:var(--danger);color:#fff;font-size:11px;font-weight:700;border-radius:999px;padding:2px 7px;line-height:1.4}
+  .wrap{max-width:1120px;margin:0 auto;padding:34px 24px}
+  .hero{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:16px;margin-bottom:26px}
+  .hero h1{font-size:26px;font-weight:700}
+  .hero p{color:var(--muted);font-size:14px;margin:6px 0 0}
+  .btn,.btn-primary,.btn-danger{border:none;border-radius:999px;padding:10px 18px;font-size:13.5px;font-weight:600;cursor:pointer;text-decoration:none;display:inline-flex;align-items:center;gap:7px;font-family:inherit}
+  .btn-primary{background:linear-gradient(90deg,var(--accent),var(--accent-2));color:#fff}
+  .btn-danger{background:var(--danger-light);color:var(--danger);border:1px solid #fecaca}
+  .btn-danger:hover{background:var(--danger);color:#fff}
+  .btn-secondary{background:var(--surface);color:var(--text);border:1px solid var(--border)}
+  .card{background:var(--surface);border:1px solid var(--border);border-radius:var(--radius);box-shadow:var(--shadow);padding:22px;margin-bottom:20px}
+  .rule{background:var(--accent-light);border:1px solid #dbe6fb;border-radius:var(--radius-sm);padding:13px 16px;font-size:13px;color:var(--text);line-height:1.55;margin-bottom:22px}
+  .rule strong{color:var(--accent)}
+  .role-note{font-size:13px;color:var(--muted);background:#fff7ed;border:1px solid #fed7aa;border-radius:var(--radius-sm);padding:11px 15px;margin-bottom:18px}
+  .order-card{border:1px solid var(--border);border-radius:var(--radius);padding:18px 20px;margin-bottom:14px;background:var(--surface);box-shadow:var(--shadow)}
+  .order-head{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:10px;margin-bottom:12px}
+  .order-id{font-weight:700;font-size:15px}
+  .order-meta{color:var(--muted);font-size:12.5px}
+  .pill{display:inline-block;border-radius:999px;padding:4px 11px;font-size:12px;font-weight:600}
+  .pill.Pending{background:#fff7ed;color:#c2410c}
+  .pill.Processing{background:var(--accent-light);color:var(--accent)}
+  .pill.Shipped,.pill.At\ Warehouse{background:#fefce8;color:#a16207}
+  .pill.Out\ for\ Delivery{background:#eff6ff;color:#1d4ed8}
+  .pill.Delivered{background:var(--success-light);color:var(--success)}
+  .pill.Cancelled{background:var(--danger-light);color:var(--danger)}
+  .pill.other{background:#f1f5f9;color:var(--muted)}
+  .items{list-style:none;padding:0;margin:10px 0;display:grid;gap:6px}
+  .items li{font-size:13.5px;display:flex;justify-content:space-between;gap:12px;border-bottom:1px dashed var(--border);padding-bottom:5px}
+  .items li:last-child{border-bottom:none;padding-bottom:0}
+  .total-row{display:flex;justify-content:space-between;flex-wrap:wrap;gap:12px;align-items:center;margin-top:12px;padding-top:12px;border-top:1px solid var(--border);font-size:13.5px}
+  .total-row strong{font-size:15px}
+  .actions{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+  .actions select{border:1px solid var(--border);border-radius:var(--radius-sm);padding:8px 10px;font-family:inherit;font-size:13px;background:#fff}
+  .empty{text-align:center;padding:48px 20px;color:var(--muted)}
+  .empty h3{color:var(--text);margin-bottom:6px}
+  .pagination{display:flex;gap:8px;justify-content:center;margin-top:24px}
+  .pagination a{padding:8px 14px;border:1px solid var(--border);border-radius:var(--radius-sm);text-decoration:none;color:var(--accent);background:#fff;font-size:13px;font-weight:600}
+  .pagination .current{background:var(--accent);color:#fff;border-color:var(--accent)}
+  .toast{position:fixed;top:76px;right:22px;z-index:50;background:#fff;border:1px solid var(--border);border-left:4px solid var(--success);border-radius:12px;box-shadow:var(--shadow-lg);padding:12px 16px;max-width:360px;font-size:13.5px;margin-bottom:10px}
+  .toast.error{border-left-color:var(--danger)}
+  @media(max-width:600px){.wrap{padding:20px 14px}nav{padding:12px 16px}.nav-links{gap:14px}}
+</style>
+</head>
+<body>
+
+<nav>
+  <a href="{% url 'home' %}" class="brand">
+    <img src="{% static 'landing/imgs/logo.png' %}" alt="StoreHub logo">
+  </a>
+  <div class="nav-links">
+    <a href="{% url 'home' %}">Home</a>
+    <a href="{% url 'all_my_stores' %}" class="active">My Stores</a>
+    <a href="{% url 'fulfillment:store_overview' store.id %}">Fulfillment</a>
+    <a href="{% url 'notifications' %}">Notifications{% if unread_notification_count %} <span class="badge">{{ unread_notification_count }}</span>{% endif %}</a>
+    <a href="{% url 'profile' %}">Profile</a>
+  </div>
+</nav>
+
+<div id="toast-stack">
+  {% if messages %}
+    {% for message in messages %}
+      <div class="toast {% if message.tags == 'success' %}success{% else %}error{% endif %}">{{ message }}</div>
+    {% endfor %}
+  {% endif %}
+</div>
+
+<div class="wrap">
+  <div class="hero">
+    <div>
+      <h1>{{ store.name }} — Orders</h1>
+      <p>Track and manage your store's orders.</p>
+    </div>
+    <div style="display:flex;gap:8px;flex-wrap:wrap">
+      <a class="btn btn-secondary" href="{% url 'all_my_stores' %}">Back to My Stores</a>
+      {% if user_membership.role == 'owner' or user_membership.role == 'manager' %}
+        <a class="btn btn-primary" href="{% url 'fulfillment:work_pool' store.id %}">Open Work Pool</a>
+      {% endif %}
+    </div>
+  </div>
+
+  {% if can_manage and not store.pickup_location %}
+    <div style="background:var(--danger-light);border:1px solid #fecaca;color:#991b1b;border-radius:var(--radius-sm);padding:13px 16px;margin-bottom:18px;font-size:13.5px">
+      <strong>No pickup address on file.</strong> <a href="{% url 'edit_store' store.id %}" style="color:inherit;font-weight:700">Add your pickup address and phone in Edit Store</a> before shipping orders, or couriers cannot collect them.
+    </div>
+  {% endif %}
+
+  <div class="rule"><strong>Delivery-fee rule:</strong> {{ delivery_fee_rule }}</div>
+  {% if not can_manage %}
+    <div class="role-note">You are viewing this page as a {{ user_membership.get_role_display }}. Only owners and managers can change order statuses.</div>
+  {% endif %}
+
+  {% if store_orders %}
+    {% for so in store_orders %}
+      <div class="card order-card">
+        <div class="order-head">
+          <div>
+            <div class="order-id">Order #{{ so.order_id }}</div>
+            <div class="order-meta">
+              Placed {{ so.order.created_at|date:"M j, Y H:i" }}
+              · Customer: {{ so.order.user.username|default:"—" }}
+              {% if so.order.payment_type == 'cash' %}· Cash on delivery{% endif %}
+            </div>
+          </div>
+          <span class="pill {{ so.status|default:'Pending'|slugify }} {% if so.status not in 'Pending,Processing,Shipped,At Warehouse,Out for Delivery,Delivered,Cancelled' %}other{% endif %}">{{ so.status|default:"Pending" }}</span>
+        </div>
+
+        <ul class="items">
+          {% for item in so.items.all %}
+            <li>
+              <span>{{ item.quantity }} × {{ item.product.name|default:"Item" }}</span>
+              <span>{{ item.price_at_purchase|default:0 }} each</span>
+            </li>
+          {% empty %}
+            <li><span>No items recorded</span></li>
+          {% endfor %}
+        </ul>
+
+        <div class="total-row">
+          <div>
+            <span>Your part: <strong>{{ so.subtotal|default:0 }}</strong></span>
+            · Order total (cash to collect): <strong>{{ so.order.total_price|default:0 }}</strong>
+            {% if so.order.delivery_fee is not None %}· Delivery fee: {{ so.order.delivery_fee }}{% endif %}
+          </div>
+          <div class="actions">
+            {% if can_manage and so.status == 'Pending' or can_manage and so.status == 'Processing' %}
+              <form method="post">
+                {% csrf_token %}
+                <input type="hidden" name="store_order_id" value="{{ so.id }}">
+                <select name="status" aria-label="New status for order #{{ so.order_id }}">
+                  {% if so.status == 'Pending' %}<option value="Processing">Processing</option>{% endif %}
+                  {% if so.status == 'Processing' %}<option value="Shipped">Shipped</option>{% endif %}
+                  <option value="Cancelled">Cancelled</option>
+                </select>
+                <button type="submit" class="btn btn-danger">Update</button>
+              </form>
+            {% endif %}
+          </div>
+        </div>
+      </div>
+    {% endfor %}
+
+    {% if store_orders.has_other_pages %}
+      <div class="pagination">
+        {% if store_orders.has_previous %}<a href="?page={{ store_orders.previous_page_number }}">Previous</a>{% endif %}
+        <span class="current">Page {{ store_orders.number }} of {{ store_orders.paginator.num_pages }}</span>
+        {% if store_orders.has_next %}<a href="?page={{ store_orders.next_page_number }}">Next</a>{% endif %}
+      </div>
+    {% endif %}
+  {% else %}
+    <div class="card empty">
+      <h3>No orders yet</h3>
+      <p>Orders for {{ store.name }} will appear here as shoppers place them.</p>
+    </div>
+  {% endif %}
+</div>
+
+</body>
+</html>

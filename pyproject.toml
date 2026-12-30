@@ -1,0 +1,16 @@
+[tool.ruff]
+target-version = "py312"
+extend-exclude = [
+    "*/migrations/*",
+]
+
+[tool.ruff.lint]
+# Pyflakes (F) plus syntax/indentation-level pycodestyle checks (E4, E7, E9).
+# Keep this clean in CI via `python -m ruff check .`.
+select = ["E4", "E7", "E9", "F"]
+
+[tool.ruff.lint.per-file-ignores]
+# Channels imports must run after get_asgi_application() initializes Django.
+"Online_Store/asgi.py" = ["E402"]
+# AppConfig.ready() imports signal handlers for their side effects.
+"**/apps.py" = ["F401"]

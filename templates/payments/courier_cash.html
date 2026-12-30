@@ -1,0 +1,87 @@
+{% extends "payments/_base.html" %}
+{% block title %}Courier cash{% endblock %}
+
+{% block nav %}
+  <a href="{% url 'payments:wallet' %}">My Wallet</a>
+  <a href="{% url 'payments:platform' %}">Platform</a>
+  <a href="{% url 'payments:courier_cash' %}" class="active">Courier Cash</a>
+  <a href="{% url 'returns:appeals' %}">Appeals{% if pending_appeals %} ({{ pending_appeals }}){% endif %}</a>
+  <a href="{% url 'delivery:failure_rates' %}">Delivery Risks</a>
+  <a href="{% url 'delivery:overdue_claims' %}">Overdue Parcels</a>
+  <a href="{% url 'admin:index' %}">Admin</a>
+{% endblock %}
+
+{% block content %}
+  <div class="page-head">
+    <h1>Courier cash &amp; remittances</h1>
+    <p class="head-sub">Cash-on-delivery and return fees physically held by couriers. Visible to superusers only.</p>
+  </div>
+
+  <div class="hero-card">
+    <div class="label">Cash still owed by couriers</div>
+    <div class="amount">${{ totals.outstanding|floatformat:2 }}</div>
+    <div class="note">Collected ${{ totals.collected|floatformat:2 }} &middot; Remitted ${{ totals.remitted|floatformat:2 }} &middot; Collected = remitted + outstanding. A courier cannot claim another cash mission once their outstanding reaches ${{ limit|floatformat:2 }}.</div>
+  </div>
+
+  <div class="card">
+    <h3>Record a remittance</h3>
+    <p class="sub">Log cash handed over by a courier. Outstanding cash is held against their wallet until remitted.</p>
+    <form method="post" action="{% url 'payments:courier_cash' %}" class="withdraw-row">
+      {% csrf_token %}
+      <select name="courier_id" class="control grow" required>
+        <option value="">Select a courier</option>
+        {% for row in rows %}
+          {% if row.outstanding > 0 %}<option value="{{ row.courier.id }}">{{ row.courier }} — owes ${{ row.outstanding|floatformat:2 }}</option>{% endif %}
+        {% endfor %}
+      </select>
+      <input type="number" name="amount" step="0.01" min="0.01" placeholder="Amount in $" required>
+      <input type="text" name="note" class="control" placeholder="Note (optional)">
+      <button type="submit" class="btn">Record remittance</button>
+    </form>
+  </div>
+
+  <div class="card">
+    <h3>What each courier owes</h3>
+    <p class="sub">Collected = remitted + outstanding for every courier.</p>
+    <div class="table-scroll">
+      <table>
+        <thead><tr><th>Courier</th><th class="r">Collected</th><th class="r">Remitted</th><th class="r">Outstanding</th></tr></thead>
+        <tbody>
+          {% for row in rows %}
+            <tr>
+              <td>{{ row.courier }}</td>
+              <td class="r">${{ row.collected|floatformat:2 }}</td>
+              <td class="r">${{ row.remitted|floatformat:2 }}</td>
+              <td class="r {% if row.outstanding > 0 %}minus{% endif %}">${{ row.outstanding|floatformat:2 }}</td>
+            </tr>
+          {% empty %}
+            <tr><td colspan="4" class="empty-row">No courier has collected cash yet.</td></tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+  </div>
+
+  <div class="card">
+    <h3>Remittance history</h3>
+    <p class="sub">Newest first. The most recent 50 handovers.</p>
+    <div class="table-scroll">
+      <table>
+        <thead><tr><th>Date</th><th>Courier</th><th class="r">Amount</th><th>Note</th><th>Recorded by</th></tr></thead>
+        <tbody>
+          {% for remittance in remittances %}
+            <tr>
+              <td class="muted">{{ remittance.created_at|date:"M j, Y H:i" }}</td>
+              <td>{{ remittance.courier }}</td>
+              <td class="plus">+${{ remittance.amount|floatformat:2 }}</td>
+              <td>{{ remittance.note|default:"—" }}</td>
+              <td class="muted">{{ remittance.recorded_by|default:"—" }}</td>
+            </tr>
+          {% empty %}
+            <tr><td colspan="5" class="empty-row">No remittances recorded yet.</td></tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+  </div>
+{% endblock %}

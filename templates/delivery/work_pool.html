@@ -101,6 +101,7 @@
 <nav>
   <a href="{% url 'home' %}" class="brand"><img src="{% static 'landing/imgs/logo.png' %}" alt="StoreHub logo"></a>
   <div class="nav-links">
+    <a href="{% url 'notifications' %}">Notifications{% if unread_notification_count %} <span style="background:var(--danger,#ef4444);color:#fff;font-size:11px;font-weight:700;border-radius:999px;padding:2px 7px;line-height:1.4">{{ unread_notification_count }}</span>{% endif %}</a>
     <a href="{% url 'delivery:work_pool' %}" class="active">Work Pool</a>
     <a href="{% url 'payments:wallet' %}">My Wallet</a>
     {% if request.user.profile.is_warehouse_staff %}
@@ -179,12 +180,18 @@
 
         {% if my_active_claims %}
           {% for claim in my_active_claims %}
-            <div class="claim-card" data-deadline="{{ claim.deadline|date:'c' }}">
+            <div class="claim-card" data-deadline="{{ claim.deadline|date:'c' }}"{% if claim.status == 'picked_up' %} data-held-goods="true"{% endif %}>
               <div class="claim-row-head">
                 <span>Order #{{ claim.mission.order_id }}</span>
                 <span class="timer-text" data-timer-text>--</span>
               </div>
               <div class="claim-sub">{{ claim.mission.get_kind_display }} &middot; claimed {{ claim.claimed_at|timesince }} ago</div>
+              {% if claim.status == "picked_up" and claim.is_expired %}
+                <div class="claim-sub" style="color:var(--danger);font-weight:700">Overdue — flagged to staff; this mission stays yours until reassigned.</div>
+              {% endif %}
+              {% if claim.mission.parcel_location %}
+                <div class="claim-sub">Staff-confirmed parcel location: {{ claim.mission.parcel_location }}</div>
+              {% endif %}
               <div class="claim-actions">
                 <a href="{% url 'delivery:claim_detail' claim.id %}" class="btn-primary btn-sm">View &amp; Finish</a>
                 {% if claim.status == "claimed" %}
@@ -220,7 +227,7 @@ function tickTimers(){
     var remaining = deadline - Date.now();
     var textEl = card.querySelector('[data-timer-text]');
     card.classList.remove('urgent');
-    if (remaining <= 0) { textEl.textContent = 'Expired'; return; }
+    if (remaining <= 0) { textEl.textContent = card.dataset.heldGoods === 'true' ? 'Overdue' : 'Expired'; return; }
     var h = Math.floor(remaining / 3600000), m = Math.floor((remaining % 3600000) / 60000);
     textEl.textContent = h + 'h ' + m + 'm left';
     if (remaining <= URGENT_MS) card.classList.add('urgent');

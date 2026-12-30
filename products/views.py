@@ -1,5 +1,6 @@
 from django.contrib import messages
 from django.contrib.auth.decorators import login_required
+from django.db import transaction
 from django.http import JsonResponse
 from django.shortcuts import redirect, render
 
@@ -8,8 +9,8 @@ from shopper_interface.models import Cart, CartItem, Wishlist, WishlistItem, Rec
 from orders.models import OrderItem
 from shopper_interface.recommendations import get_related_products
 
-from .forms import (ProductForm, ProductImageFormSet, Review_Form, SpecFormSet,
-                    Suggest_Category_Form)
+from .forms import (ProductForm, ProductImageFormSet, ProductUpdateForm,
+                    Review_Form, SpecFormSet, Suggest_Category_Form)
 from .models import (SELF_REVIEW_ERROR, Category, Product, Review, Spec,
                      SpecType, SuggestedCategory)
 
@@ -24,7 +25,7 @@ def Create_Product(request, current_store_id):
         return redirect("/")
 
     membership = Membership.objects.filter(
-        store=current_store, user=request.user
+        store=current_store, user=request.user, is_active=True
     ).first()
     if not membership or membership.role not in ("owner", "manager"):
         messages.error(request, "You don't have permission to access this page!")
@@ -93,7 +94,7 @@ def Manage_Specs(request, product_id):
         return redirect("/")
 
     membership = Membership.objects.filter(
-        store=product.store, user=request.user
+        store=product.store, user=request.user, is_active=True
     ).first()
     if not membership or membership.role not in ("owner", "manager"):
         messages.error(request, "You don't have permission to access this page!")
@@ -125,7 +126,7 @@ def Update_Product(request, product_id):
 
     current_store = old_product.store
     membership = Membership.objects.filter(
-        store=current_store, user=request.user
+        store=current_store, user=request.user, is_active=True
     ).first()
     if not membership or membership.role not in ("owner", "manager"):
         messages.error(request, "You don't have permission to access this page!")
@@ -135,33 +136,104 @@ def Update_Product(request, product_id):
     primary_image = old_product.images.filter(is_primary=True).first()
 
     if request.method == "POST":
-        update_product_form = ProductForm(
-            request.POST, request.FILES, instance=old_product
-        )
-
         if "Update_Product_btn" in request.POST:
-            if update_product_form.is_valid():
-                update_product_form.save()
-                messages.success(request, "Product updated successfully!")
-                return redirect(f"/products/view_product/{product_id}/")
+            # Lock the product row while comparing the form's stock baseline to
+            # live stock: a sale that landed while the form was open must never
+            # be overwritten by the stale value in the form (28).
+            with transaction.atomic():
+                locked_product = (
+                    Product.objects.select_for_update().filter(id=product_id).first()
+                )
+                if not locked_product:
+                    messages.error(request, "Product not found!")
+                    return redirect("/")
+                # Capture live stock *before* binding the form: Django's
+                # ModelForm copies cleaned POST values onto its instance during
+                # validation, which would otherwise hide concurrent sales.
+                live = locked_product.current_stock
+                update_product_form = ProductUpdateForm(
+                    request.POST, request.FILES, instance=locked_product
+                )
+                if update_product_form.is_valid():
+                    original = update_product_form.cleaned_data.get(
+                        "original_current_stock"
+                    )
+                    submitted = update_product_form.cleaned_data.get("current_stock")
+                    new_stock = None
 
-            else:
+                    if submitted is None:
+                        # Omitting stock must never wipe it.
+                        new_stock = live
+                    elif original is not None:
+                        # Apply the merchant's change as an adjustment on top of
+                        # live stock, preserving any sales in between.
+                        new_stock = (live or 0) + (submitted - original)
+                    elif submitted == live:
+                        new_stock = live
+                    else:
+                        update_product_form.add_error(
+                            "current_stock",
+                            "Stock changed while you were editing. Reload the page before saving.",
+                        )
+
+                    if new_stock is not None and new_stock < 0:
+                        update_product_form.add_error(
+                            "current_stock",
+                            "This stock adjustment would leave fewer than 0 units.",
+                        )
+                        new_stock = None
+
+                    if new_stock is not None:
+                        product = update_product_form.save(commit=False)
+                        product.current_stock = new_stock
+                        product.save(
+                            update_fields=[
+                                field
+                                for field in ProductUpdateForm.Meta.fields
+                                if field != "original_current_stock"
+                            ]
+                        )
+                        if original is not None and live != original:
+                            messages.info(
+                                request,
+                                f"Stock was {live} when you saved (was {original} when "
+                                f"you opened this page); your change was applied as an "
+                                f"adjustment, leaving {new_stock} units.",
+                            )
+                        messages.success(request, "Product updated successfully!")
+                        return redirect(f"/products/view_product/{product_id}/")
                 messages.error(request, "Invalid form!")
-
-        if "delete_product_btn" in request.POST:
-            old_product.is_active = False
-            old_product.save(update_fields=["is_active"])
+        elif "delete_product_btn" in request.POST:
+            with transaction.atomic():
+                locked_product = (
+                    Product.objects.select_for_update().filter(id=product_id).first()
+                )
+                if locked_product:
+                    locked_product.is_active = False
+                    locked_product.save(update_fields=["is_active"])
             messages.success(request, "Product deactivated successfully!")
             return redirect(f"/merchant/store/{current_store.id}/")
 
-        if "reactivate_product_btn" in request.POST:
-            old_product.is_active = True
-            old_product.save(update_fields=["is_active"])
+        elif "reactivate_product_btn" in request.POST:
+            with transaction.atomic():
+                locked_product = (
+                    Product.objects.select_for_update().filter(id=product_id).first()
+                )
+                if locked_product:
+                    locked_product.is_active = True
+                    locked_product.save(update_fields=["is_active"])
             messages.success(request, "Product reactivated!")
             return redirect(f"/products/view_product/{product_id}/")
 
+        else:
+            update_product_form = ProductUpdateForm(
+                request.POST, request.FILES, instance=old_product
+            )
     else:
-        update_product_form = ProductForm(instance=old_product)
+        update_product_form = ProductUpdateForm(
+            instance=old_product,
+            initial={"original_current_stock": old_product.current_stock},
+        )
 
     context = {
         "update_product_form": update_product_form,
@@ -174,10 +246,17 @@ def Update_Product(request, product_id):
 
 def View_Product(request, product_id):
     product = (
-        Product.active.select_related("category", "store").filter(id=product_id).first()
+        Product.available.select_related("category", "store")
+        .filter(id=product_id)
+        .first()
     )
     if not product:
-        messages.error(request, "Product not found!")
+        if Product.objects.filter(id=product_id).exists():
+            messages.error(
+                request, "This product is no longer available (inactive or from a closed store)."
+            )
+        else:
+            messages.error(request, "Product not found!")
         return redirect("/")
 
     if request.user.is_authenticated:
@@ -199,7 +278,7 @@ def View_Product(request, product_id):
     is_store_member = (
         request.user.is_authenticated
         and Membership.objects.filter(
-            user=request.user, store=product.store
+            user=request.user, store=product.store, is_active=True
         ).exists()
     )
     if request.user.is_authenticated and not is_store_member:
@@ -289,7 +368,7 @@ def Manage_Product_Images(request, product_id):
         messages.error(request, "Product not found!")
         return redirect("/")
     membership = Membership.objects.filter(
-        store=product.store, user=request.user
+        store=product.store, user=request.user, is_active=True
     ).first()
     if not membership or membership.role not in ("owner", "manager"):
         messages.error(request, "You don't have permission to access this page!")
@@ -347,110 +426,3 @@ def Review_Suggested_Categories(request):
 
     pending = SuggestedCategory.objects.filter(status="pending")
     return render(request, "products/review_suggestions.html", {"pending": pending})
-
-
-# @login_required
-# def View_Product(request, product_id):
-#     product = (
-#         Product.active.select_related("category", "store").filter(id=product_id).first()
-#     )
-#     if not product:
-#         messages.error(request, "Product not found!")
-#         return redirect("/")
-
-#     if request.user.is_authenticated:
-#         rv, created = RecentlyViewed.objects.get_or_create(
-#             user=request.user, product=product
-#         )
-#         if not created:
-#             rv.save()  # auto_now=True bumps viewed_at + triggers the 'view' Interaction signal
-
-#     specs = Spec.objects.filter(product=product).select_related("spec_type")
-
-#     primary_image = (
-#         product.images.filter(is_primary=True).first() or product.images.first()
-#     )
-
-#     has_purchased = False
-#     existing_review = None
-#     review_form = None
-#     if request.user.is_authenticated:
-#         has_purchased = OrderItem.objects.filter(
-#             order__user=request.user,
-#             order__status="Delivered",
-#             product=product,
-#         ).exists()
-#         if has_purchased:
-#             existing_review = Review.objects.filter(
-#                 user=request.user, product=product
-#             ).first()
-#             review_form = Review_Form(instance=existing_review)
-
-#     reviews = (
-#         Review.objects.filter(product=product)
-#         .select_related("user")
-#         .order_by("-creation_date")
-#     )
-
-#     context = {
-#         "product": product,
-#         "specs": specs,
-#         "related_products": get_related_products(product, limit=8),
-#         "primary_image": primary_image,
-#         "has_purchased": has_purchased,
-#         "review_form": review_form,
-#         "reviews": reviews,
-#     }
-
-#     if request.method == "POST":
-#         if not request.user.is_authenticated:
-#             messages.error(request, "Please log in to do that.")
-#             return redirect("view_product", product_id=product.id)
-
-#         if "add_to_cart_btn" in request.POST:
-#             with transaction.atomic():
-#                 locked_product = Product.objects.select_for_update().get(id=product.id)
-
-#                 cart, _ = Cart.objects.get_or_create(user=request.user)
-#                 cart_item, created = CartItem.objects.get_or_create(
-#                     cart=cart, product=locked_product
-#                 )
-#                 desired_qty = cart_item.quantity if created else cart_item.quantity + 1
-
-#                 if (
-#                     locked_product.current_stock is None
-#                     or desired_qty > locked_product.current_stock
-#                 ):
-#                     stock_display = locked_product.current_stock or 0
-#                     messages.error(request, f"Only {stock_display} left in stock.")
-#                     if created:
-#                         cart_item.delete()  # don't leave a 0/invalid cart row behind
-#                 else:
-#                     cart_item.quantity = desired_qty
-#                     cart_item.save()
-#                     messages.success(request, f"{product.name} added to cart!")
-
-#         elif "add_to_wishlist_btn" in request.POST:
-#             wishlist, _ = Wishlist.objects.get_or_create(user=request.user)
-#             WishlistItem.objects.get_or_create(wishlist=wishlist, product=product)
-#             messages.success(request, f"{product.name} added to wishlist!")
-
-#         elif "submit_review_btn" in request.POST:
-#             if not has_purchased:
-#                 messages.error(
-#                     request, "You can only review products you've purchased."
-#                 )
-#             else:
-#                 review_form = Review_Form(request.POST, instance=existing_review)
-#                 if review_form.is_valid():
-#                     review = review_form.save(commit=False)
-#                     review.user = request.user
-#                     review.product = product
-#                     review.save()
-#                     messages.success(request, "Review saved!")
-#                 else:
-#                     messages.error(request, "Invalid review!")
-
-#         return redirect("view_product", product_id=product.id)
-
-#     return render(request, "products/view_product.html", context)

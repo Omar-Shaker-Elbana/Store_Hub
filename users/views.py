@@ -39,7 +39,6 @@ def profile_view(request):
                 return redirect("profile")
             else:
                 messages.error(request, "Update failed. Please check the form.")
-                # return redirect("profile")
 
     else:
         update_settings = UpdateSettingsForm(instance=request.user.usersettings)
@@ -67,7 +66,6 @@ def change_password(request):
             return redirect("profile")
         else:
             messages.error(request, "Password change failed. Please check the form.")
-            # return redirect('/users/change-password/')
     else:
         form = PasswordChangeForm(request.user)
 

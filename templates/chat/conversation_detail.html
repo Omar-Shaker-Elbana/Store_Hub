@@ -318,6 +318,7 @@
     <img src="{% static 'landing/imgs/logo.png' %}" alt="StoreHub logo">
   </a>
   <div class="nav-links">
+    <a href="{% url 'notifications' %}">Notifications{% if unread_notification_count %} <span style="background:var(--danger,#ef4444);color:#fff;font-size:11px;font-weight:700;border-radius:999px;padding:2px 7px;line-height:1.4">{{ unread_notification_count }}</span>{% endif %}</a>
     <a href="{% url 'home' %}">Home</a>
     <a href="{% url 'chat:inbox' %}" class="current">Chat</a>
     <a href="{% url 'profile' %}">Profile</a>
@@ -338,6 +339,12 @@
     {% endfor %}
   {% endif %}
 </div>
+
+{% if not can_send %}
+  <div class="popup-card" style="margin:12px 24px 0;padding:12px 16px;border:1px solid #fde68a;background:#fffbeb;color:#92400e">
+    Your shared store or job invitation has ended. You can still read earlier messages, but sending is disabled.
+  </div>
+{% endif %}
 
 <div class="chat-head">
   <a href="{% url 'chat:inbox' %}" class="back-btn" aria-label="Back to inbox">
@@ -384,11 +391,11 @@
             {% endif %}
             {% for attachment in message.attachments.all %}
               {% if attachment.kind == "image" %}
-                <a class="attachment-image" data-lightbox href="{{ attachment.file.url }}">
-                  <img src="{{ attachment.file.url }}" alt="{{ attachment.original_filename }}" loading="lazy">
+                <a class="attachment-image" data-lightbox href="{{ attachment.download_url }}">
+                  <img src="{{ attachment.download_url }}" alt="{{ attachment.original_filename }}" loading="lazy">
                 </a>
               {% else %}
-                <a class="attachment-chip" href="{{ attachment.file.url }}" download target="_blank" rel="noopener">
+                <a class="attachment-chip" href="{{ attachment.download_url }}" download target="_blank" rel="noopener">
                   <span class="file-icn">
                     <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><path d="M14 2v6h6"/></svg>
                   </span>

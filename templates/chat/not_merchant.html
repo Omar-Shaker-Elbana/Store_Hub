@@ -87,6 +87,7 @@
       <img src="{% static 'landing/imgs/logo.png' %}" alt="StoreHub logo">
     </a>
     <div class="nav-links">
+      <a href="{% url 'notifications' %}">Notifications{% if unread_notification_count %} <span style="background:var(--danger,#ef4444);color:#fff;font-size:11px;font-weight:700;border-radius:999px;padding:2px 7px;line-height:1.4">{{ unread_notification_count }}</span>{% endif %}</a>
       <a href="{% url 'home' %}">Home</a>
       <a href="{% url 'profile' %}">Profile</a>
     </div>
@@ -99,12 +100,12 @@
     <div class="icon-badge">
       <svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 3h18v4H3z"/><path d="M5 7v13a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1V7"/><path d="M9 21V12h6v9"/></svg>
     </div>
-    <h1>Merchants only</h1>
-    <p>Chat is only available to registered merchants. Becoming one only takes a few seconds.</p>
+    <h1>Chat access required</h1>
+    <p>Chat is available to store members and anyone with an active job invitation. Join a store or accept an invitation to start chatting.</p>
 
-    <a href="{% url 'become_merchant' %}" class="become-btn">
+    <a href="{% url 'create_store' %}" class="become-btn">
       <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="M5 12h14M12 5l7 7-7 7"/></svg>
-      Become a Merchant
+      Create or join a store
     </a>
     <a href="{% url 'home' %}" class="dismiss-link">Not right now, take me home</a>
   </div>

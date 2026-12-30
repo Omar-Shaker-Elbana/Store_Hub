@@ -1,5 +1,33 @@
-db.sqlite3
+# Python
 __pycache__/
-*.pyc
+*.py[cod]
+*.egg-info/
+
+# Virtual environments
+.venv/
+venv/
+
+# Local environment configuration (secrets)
 .env
+
+# Local databases
+*.sqlite3
+*.sqlite3-journal
+
+# Generated demo credentials (never commit)
+demo_credentials.txt
+demo_credentials*.txt
+
+# Uploaded media and collected static files
 media/
+staticfiles/
+
+# Linting, test and coverage caches
+.ruff_cache/
+.pytest_cache/
+.coverage
+htmlcov/
+
+# OS files
+.DS_Store
+Thumbs.db

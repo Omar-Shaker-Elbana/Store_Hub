@@ -11,7 +11,7 @@ https://docs.djangoproject.com/en/6.0/ref/settings/
 """
 
 import os
-from os import path
+import sys
 from pathlib import Path
 
 from dotenv import load_dotenv
@@ -48,7 +48,7 @@ INSTALLED_APPS = [
     "merchant_interface",
     "chat",
     "fulfillment",
-     "delivery",
+    "delivery",
     "warehouse",
     "payments",
     "returns",
@@ -56,12 +56,12 @@ INSTALLED_APPS = [
     "allauth",
     "allauth.account",
     "allauth.socialaccount",
-    "allauth.socialaccount.providers.google",  # For Google login
-    # 'allauth.socialaccount.providers.facebook',  # For Facebook login
+    "allauth.socialaccount.providers.google",
 ]
 
 MIDDLEWARE = [
     "django.middleware.security.SecurityMiddleware",
+    "whitenoise.middleware.WhiteNoiseMiddleware",
     "django.contrib.sessions.middleware.SessionMiddleware",
     "django.contrib.auth.middleware.AuthenticationMiddleware",
     "django.middleware.common.CommonMiddleware",
@@ -83,6 +83,7 @@ TEMPLATES = [
                 "django.template.context_processors.request",
                 "django.contrib.auth.context_processors.auth",
                 "django.contrib.messages.context_processors.messages",
+                "notifications.context_processors.unread_notification_count",
             ],
         },
     },
@@ -94,23 +95,30 @@ WSGI_APPLICATION = "Online_Store.wsgi.application"
 # Database
 # https://docs.djangoproject.com/en/6.0/ref/settings/#databases
 
-DATABASES = {
-    "default": {
-        "ENGINE": "django.db.backends.sqlite3",
-        "NAME": BASE_DIR / "db.sqlite3",
+# PostgreSQL is configured entirely through environment variables (used in CI
+# so row-level select_for_update() locks are genuinely exercised). Locally, with
+# no POSTGRES_* variables set, SQLite remains the zero-setup default.
+#   POSTGRES_DB=online_store_db POSTGRES_USER=online_store_user \
+#   POSTGRES_PASSWORD=... POSTGRES_HOST=localhost POSTGRES_PORT=5432
+if os.environ.get("POSTGRES_DB"):
+    DATABASES = {
+        "default": {
+            "ENGINE": "django.db.backends.postgresql",
+            "NAME": os.environ["POSTGRES_DB"],
+            "USER": os.environ.get("POSTGRES_USER", ""),
+            "PASSWORD": os.environ.get("POSTGRES_PASSWORD", ""),
+            "HOST": os.environ.get("POSTGRES_HOST", "localhost"),
+            "PORT": os.environ.get("POSTGRES_PORT", "5432"),
+            "CONN_MAX_AGE": int(os.environ.get("DB_CONN_MAX_AGE", "0")),
+        }
     }
-}
-
-# DATABASES = {
-#     'default': {
-#         'ENGINE': 'django.db.backends.postgresql',
-#         'NAME': 'online_store_db',
-#         'USER': 'online_store_user',
-#         'PASSWORD': 'online-store-1',
-#         'HOST': 'localhost',  # or your DB host
-#         'PORT': '5432',       # default PostgreSQL port
-#     }
-# }
+else:
+    DATABASES = {
+        "default": {
+            "ENGINE": "django.db.backends.sqlite3",
+            "NAME": os.environ.get("SQLITE_DB_PATH", BASE_DIR / "db.sqlite3"),
+        }
+    }
 
 
 # Password validation
@@ -148,12 +156,51 @@ USE_TZ = True
 # https://docs.djangoproject.com/en/6.0/howto/static-files/
 
 STATIC_URL = "/static/"
+STATIC_ROOT = Path(os.environ.get("STATIC_ROOT", BASE_DIR / "staticfiles"))
+STORAGES = {
+    "default": {
+        "BACKEND": "django.core.files.storage.FileSystemStorage",
+    },
+    "staticfiles": {
+        "BACKEND": "whitenoise.storage.CompressedStaticFilesStorage",
+    },
+}
 
 STATICFILES_DIRS = [
     BASE_DIR / "static",
 ]
 MEDIA_URL = "/media/"
-MEDIA_ROOT = path.join(BASE_DIR, "media")
+MEDIA_ROOT = Path(os.environ.get("MEDIA_ROOT", BASE_DIR / "media"))
+
+# --- Production / HTTPS & cookie security -----------------------------------
+# Test runs use the plain-HTTP Django test client, so SSL redirect, HSTS and
+# secure-only cookies default to off under `manage.py test` and on otherwise
+# (including `manage.py check --deploy` and production). Every value can also
+# be overridden explicitly through environment variables.
+TESTING = "test" in sys.argv
+
+
+def _env_bool(name, default):
+    return os.environ.get(name, "True" if default else "False") == "True"
+
+
+SECURE_SSL_REDIRECT = _env_bool("SECURE_SSL_REDIRECT", not TESTING)
+SESSION_COOKIE_SECURE = _env_bool("SESSION_COOKIE_SECURE", not TESTING)
+CSRF_COOKIE_SECURE = _env_bool("CSRF_COOKIE_SECURE", not TESTING)
+SECURE_HSTS_SECONDS = int(
+    os.environ.get("SECURE_HSTS_SECONDS", "0" if TESTING else "31536000")
+)
+SECURE_HSTS_INCLUDE_SUBDOMAINS = _env_bool("SECURE_HSTS_INCLUDE_SUBDOMAINS", True)
+SECURE_HSTS_PRELOAD = _env_bool("SECURE_HSTS_PRELOAD", True)
+SECURE_CONTENT_TYPE_NOSNIFF = True
+SECURE_REFERRER_POLICY = os.environ.get(
+    "SECURE_REFERRER_POLICY", "same-origin"
+)
+SECURE_CROSS_ORIGIN_OPENER_POLICY = "same-origin"
+SECURE_PROXY_SSL_HEADER = ("HTTP_X_FORWARDED_PROTO", "https")
+X_FRAME_OPTIONS = "DENY"
+SESSION_COOKIE_SAMESITE = "Lax"
+CSRF_COOKIE_SAMESITE = "Lax"
 
 
 LOGIN_URL = "/accounts/login/"
@@ -169,14 +216,23 @@ AUTHENTICATION_BACKENDS = [
 ACCOUNT_LOGIN_METHODS = {"email"}
 ACCOUNT_SIGNUP_FIELDS = ["email*", "password1*", "password2*"]
 ACCOUNT_UNIQUE_EMAIL = True
-ACCOUNT_EMAIL_VERIFICATION = "none"
+# Invitations/roles are granted by email address, so signups must verify the
+# address they claim. Google sign-in still works for the real owner of that
+# Google-verified address.
+ACCOUNT_EMAIL_VERIFICATION = "mandatory"
+ACCOUNT_CONFIRM_EMAIL_ON_GET = True
+ACCOUNT_LOGIN_ON_EMAIL_CONFIRMATION = True
+ACCOUNT_EMAIL_CONFIRMATION_EXPIRE_DAYS = 3
 
 LOGIN_REDIRECT_URL = "/"
 ACCOUNT_LOGOUT_REDIRECT_URL = "/"
 
-# Dev-only: prints "sent" emails to the console instead of actually sending them.
-# Swap for a real backend (SES, SendGrid, etc.) in Phase 3.
-EMAIL_BACKEND = "django.core.mail.backends.console.EmailBackend"
+# By default, prints "sent" emails to the console (useful locally, since email
+# verification is mandatory). Set EMAIL_BACKEND in production to an SMTP or
+# transactional provider backend (and configure its EMAIL_* settings).
+EMAIL_BACKEND = os.environ.get(
+    "EMAIL_BACKEND", "django.core.mail.backends.console.EmailBackend"
+)
 
 # --- Social login ---
 SOCIALACCOUNT_PROVIDERS = {
@@ -215,3 +271,7 @@ ACCOUNT_FORMS = {
 }
 
 SOCIALACCOUNT_ADAPTER = "users.adapters.CustomSocialAccountAdapter"
+
+# 100% offers are honoured (free items charge 0). Set to False to cap offers
+# below 100% in ProductForm instead, with a clear validation message.
+ALLOW_100_PERCENT_OFFER = os.environ.get("ALLOW_100_PERCENT_OFFER", "True") == "True"

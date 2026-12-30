@@ -29,8 +29,13 @@ FOLLOWED_STORE_BOOST = 4  # score bump for products from stores the user follows
 
 
 def _reorder(ids):
-    """Requery preserving the ranked order from a cached id list."""
-    products = Product.objects.filter(id__in=ids).select_related("category", "store")
+    """Requery preserving the ranked order from a cached id list.
+
+    Re-checks availability on every read (24), so a cached id for a product
+    that was deactivated or whose store was disabled is dropped even before
+    its cache entry expires.
+    """
+    products = Product.available.filter(id__in=ids).select_related("category", "store")
     order = {pid: i for i, pid in enumerate(ids)}
     return sorted(products, key=lambda p: order.get(p.id, 999))
 
@@ -49,7 +54,7 @@ def get_popular_products(limit=10, category=None):
     key = f"popular_{category.id if category else 'all'}_{limit}"
     ids = cache.get(key)
     if ids is None:
-        qs = Product.objects.filter(current_stock__gt=0)
+        qs = Product.available.filter(current_stock__gt=0)
         if category:
             qs = qs.filter(category=category)
         qs = (
@@ -86,11 +91,15 @@ def get_related_products(product, limit=8):
             .annotate(score=Sum("weight"))
             .order_by("-score")[:limit]
         )
-        ids = [row["product_id"] for row in co_occurring]
+        ids = list(
+            Product.available.filter(
+                id__in=[row["product_id"] for row in co_occurring]
+            ).values_list("id", flat=True)
+        )
 
         if len(ids) < limit:
             needed = limit - len(ids)
-            fallback_qs = Product.objects.filter(
+            fallback_qs = Product.available.filter(
                 category=product.category, current_stock__gt=0
             )
             band = _price_band(product)
@@ -149,7 +158,7 @@ def get_recommendations_for_user(user, limit=10):
         )
         if followed_store_ids:
             followed_candidates = (
-                Product.objects.filter(
+                Product.available.filter(
                     store_id__in=followed_store_ids, current_stock__gt=0
                 )
                 .exclude(id__in=seen_ids)
@@ -172,7 +181,7 @@ def get_recommendations_for_user(user, limit=10):
             cat_ids = [c["product__category_id"] for c in top_cats]
             needed = limit - len(ids)
             fallback = (
-                Product.objects.filter(category_id__in=cat_ids, current_stock__gt=0)
+                Product.available.filter(category_id__in=cat_ids, current_stock__gt=0)
                 .exclude(id__in=seen_ids + ids)
                 .order_by("-sold")[:needed]
                 .values_list("id", flat=True)
@@ -181,7 +190,7 @@ def get_recommendations_for_user(user, limit=10):
 
         if len(ids) < limit:
             fetch_limit = (limit - len(ids)) * 2
-            total_products = Product.objects.count()
+            total_products = Product.available.count()
             while len(ids) < limit:
                 candidates = get_popular_products(limit=fetch_limit)
                 added_any = False
@@ -214,7 +223,11 @@ def get_frequently_bought_together(product, limit=5):
             .annotate(times_bought_together=Count("id"))
             .order_by("-times_bought_together")[:limit]
         )
-        ids = [row["product_id"] for row in co_bought]
+        ids = list(
+            Product.available.filter(
+                id__in=[row["product_id"] for row in co_bought]
+            ).values_list("id", flat=True)
+        )
         cache.set(key, ids, FBT_TTL)
     return _reorder(ids)
 
@@ -288,7 +301,10 @@ def get_recommended_stores(user, limit=FEED_STORE_BATCH):
                 .distinct()
             )
             scored = (
-                base_qs.filter(products__category_id__in=interacted_categories)
+                base_qs.filter(
+                    products__category_id__in=interacted_categories,
+                    products__is_active=True,
+                )
                 .annotate(relevance=Count("products__sold"))
                 .order_by("-relevance")
                 .values_list("id", flat=True)
@@ -309,7 +325,7 @@ def get_recommended_stores(user, limit=FEED_STORE_BATCH):
         cache.set(cache_key, ids, STORE_REC_TTL)
 
     store_order = {sid: i for i, sid in enumerate(ids)}
-    stores = Store.objects.filter(id__in=ids)
+    stores = Store.objects.filter(id__in=ids, enabled=True)
     return sorted(stores, key=lambda s: store_order.get(s.id, 999))
 
 

@@ -29,6 +29,15 @@ class DirectConversationTests(TestCase):
         self.alice = make_merchant("alice@example.com")
         self.bob = make_merchant("bob@example.com")
         self.carol = make_merchant("carol@example.com")
+        # Chat access (23) comes from store membership or an active invitation,
+        # not the is_merchant flag.
+        niche = Niche.objects.create(name="Electronics")
+        store = Store.objects.create(name="Test Store", niche=niche)
+        Membership.objects.create(
+            user=self.alice, store=store, role="owner",
+            wage_type="percentage", wage=50,
+        )
+        Membership.objects.create(user=self.bob, store=store, role="helper")
 
     def test_get_or_create_between_is_symmetric(self):
         convo1, created1 = DirectConversation.objects.get_or_create_between(
@@ -240,3 +249,19 @@ class AnnouncementTests(TestCase):
         response = client.get(reverse("chat:store_announcements", args=[self.store.id]))
         self.assertEqual(response.status_code, 200)
         self.assertContains(response, "welcome")
+
+    def test_announcements_page_shows_announcer_role_pill(self):
+        client = Client()
+        client.force_login(self.owner)
+        response = client.get(reverse("chat:store_announcements", args=[self.store.id]))
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.context["membership"].role, "owner")
+        self.assertContains(response, '<span class="role-pill">Owner</span>')
+
+        client.force_login(self.manager)
+        response = client.get(reverse("chat:store_announcements", args=[self.store.id]))
+        self.assertContains(response, '<span class="role-pill">Manager</span>')
+
+        client.force_login(self.helper)
+        response = client.get(reverse("chat:store_announcements", args=[self.store.id]))
+        self.assertNotContains(response, '<span class="role-pill">')

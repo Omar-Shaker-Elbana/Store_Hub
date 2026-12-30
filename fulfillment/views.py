@@ -87,7 +87,7 @@ def claim_detail(request, claim_id):
         id=claim_id,
     )
     store = claim.store_order.store
-    membership = Membership.objects.filter(user=request.user, store=store).first()
+    membership = Membership.objects.filter(user=request.user, store=store, is_active=True).first()
 
     is_owner_or_manager = membership is not None and membership.role in (
         "owner",
@@ -119,7 +119,10 @@ def finish_claim(request, claim_id):
     if error:
         messages.error(request, error)
     else:
-        messages.success(request, "Nice work — order marked finished and wallet updated.")
+        messages.success(
+            request,
+            "Nice work — order marked finished. Staff commission is paid after delivery.",
+        )
     return redirect("fulfillment:claim_detail", claim_id=claim_id)
 
 
@@ -142,13 +145,14 @@ def store_overview(request, store_id):
     """Owner/manager oversight: everyone's active + recent claims, what each
     staff member has earned at this store, and the store's treasury."""
     store = get_object_or_404(Store, id=store_id)
-    membership = Membership.objects.filter(user=request.user, store=store).first()
+    membership = Membership.objects.filter(user=request.user, store=store, is_active=True).first()
     if not membership or membership.role not in ("owner", "manager"):
         messages.error(request, "You don't have permission to view this.")
         return redirect("create_store")
 
     services.release_expired_claims(store=store)
-    payments_services.close_due_payrolls(stores=[store])
+    # Payroll is never run on page load: this page only reads it; the scheduled
+    # run_payroll job closes finished months.
 
     active_claims = (
         OrderClaim.objects.filter(store_order__store=store, status="claimed")

@@ -1,6 +1,14 @@
 from django.contrib import admin
 
-from .models import Account, LedgerEntry, OrderSettlement, PayrollRun
+from .models import (
+    Account,
+    CourierCash,
+    CourierCashEntry,
+    CourierRemittance,
+    LedgerEntry,
+    OrderSettlement,
+    PayrollRun,
+)
 
 
 class ReadOnlyAdmin(admin.ModelAdmin):
@@ -39,3 +47,19 @@ class OrderSettlementAdmin(ReadOnlyAdmin):
 class PayrollRunAdmin(ReadOnlyAdmin):
     list_display = ("store", "period", "salaries_due", "salaries_paid", "profit_distributed", "run_at")
     list_filter = ("period",)
+
+
+@admin.register(CourierCash)
+class CourierCashAdmin(ReadOnlyAdmin):
+    list_display = ("courier", "collected", "remitted", "outstanding", "updated_at")
+
+
+@admin.register(CourierRemittance)
+class CourierRemittanceAdmin(ReadOnlyAdmin):
+    list_display = ("courier", "amount", "note", "recorded_by", "created_at")
+
+
+@admin.register(CourierCashEntry)
+class CourierCashEntryAdmin(ReadOnlyAdmin):
+    list_display = ("courier", "kind", "amount", "description", "claim", "created_at")
+    list_filter = ("kind",)

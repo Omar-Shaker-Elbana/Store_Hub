@@ -6,7 +6,7 @@
   {% if is_warehouse %}<a href="{% url 'warehouse:pack_pool' %}">Packing Pool</a>{% endif %}
   <a href="{% url 'all_my_stores' %}">My Stores</a>
   <a href="{% url 'payments:wallet' %}" class="active">My Wallet</a>
-  {% if request.user.is_superuser %}<a href="{% url 'payments:platform' %}">Platform</a>{% endif %}
+  {% if request.user.is_superuser %}<a href="{% url 'payments:platform' %}">Platform</a><a href="{% url 'payments:courier_cash' %}">Courier Cash</a>{% endif %}
 {% endblock %}
 
 {% block content %}
@@ -18,7 +18,7 @@
   <div class="hero-card">
     <div class="label">Available balance</div>
     <div class="amount">${{ account.balance|floatformat:2 }}</div>
-    <div class="note">This is the money you can withdraw right now.</div>
+    <div class="note">{% if cash.outstanding > 0 %}You are holding <strong>${{ cash.outstanding|floatformat:2 }}</strong> of collected shopper cash (collected ${{ cash.collected|floatformat:2 }}, remitted ${{ cash.remitted|floatformat:2 }}). It is held against your balance until remitted, so you can withdraw up to ${{ available_to_withdraw|floatformat:2 }}. Cash missions stop at ${{ cash_limit|floatformat:2 }} outstanding.{% else %}This is the money you can withdraw right now.{% endif %}</div>
   </div>
 
   <div class="stats">
@@ -32,9 +32,9 @@
     <p class="sub">Pick an amount up to your available balance. It is taken out of your wallet straight away.</p>
     <form method="post" action="{% url 'payments:withdraw' %}" class="withdraw-row">
       {% csrf_token %}
-      <input type="number" name="amount" id="withdraw-amount" step="0.01" min="0.01" max="{{ account.balance|floatformat:2 }}" placeholder="Amount in $" required {% if account.balance <= 0 %}disabled{% endif %}>
-      <button type="button" class="btn btn-ghost" id="withdraw-all" {% if account.balance <= 0 %}disabled{% endif %}>Withdraw all</button>
-      <button type="submit" class="btn" {% if account.balance <= 0 %}disabled{% endif %}>Withdraw</button>
+      <input type="number" name="amount" id="withdraw-amount" step="0.01" min="0.01" max="{{ available_to_withdraw|floatformat:2 }}" placeholder="Amount in $" required {% if available_to_withdraw <= 0 %}disabled{% endif %}>
+      <button type="button" class="btn btn-ghost" id="withdraw-all" {% if available_to_withdraw <= 0 %}disabled{% endif %}>Withdraw all</button>
+      <button type="submit" class="btn" {% if available_to_withdraw <= 0 %}disabled{% endif %}>Withdraw</button>
     </form>
   </div>
 

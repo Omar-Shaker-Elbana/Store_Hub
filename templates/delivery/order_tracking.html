@@ -160,6 +160,7 @@
 <nav>
   <a href="{% url 'home' %}" class="brand"><img src="{% static 'landing/imgs/logo.png' %}" alt="StoreHub logo"></a>
   <div class="nav-links">
+    <a href="{% url 'notifications' %}">Notifications{% if unread_notification_count %} <span style="background:var(--danger,#ef4444);color:#fff;font-size:11px;font-weight:700;border-radius:999px;padding:2px 7px;line-height:1.4">{{ unread_notification_count }}</span>{% endif %}</a>
     <a href="{% url 'home' %}">
       <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m3 9 9-7 9 7v11a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/><path d="M9 22V12h6v10"/></svg>
       Home
@@ -195,8 +196,38 @@
   {% if order.delivery_failure %}
     <div class="card">
       <h3>Delivery failed</h3>
-      <p>{{ order.delivery_failure.get_reason_display }}. You have not been charged.
+      <p>{{ order.delivery_failure.get_reason_display }} (proof: {{ order.delivery_failure.get_evidence_display }}). You have not been charged.
       {% if order.status == 'Returned to Store' %}The items are back at the store.{% else %}The items are on their way back to the store.{% endif %}</p>
+      <p class="head-sub">Reported {{ order.delivery_failure.created_at|date:"M j, Y, g:i A" }}</p>
+      {% if order.delivery_failure.dispute_status == "none" %}
+        <form method="POST" action="{% url 'delivery:dispute_failure' order.id %}" style="margin-top:14px">
+          {% csrf_token %}
+          <div class="field">
+            <label for="dispute_note">This isn't right? Dispute the failed delivery</label>
+            <textarea id="dispute_note" name="note" maxlength="500" rows="2" required style="width:100%;padding:10px" placeholder="Explain what happened"></textarea>
+          </div>
+          <button type="submit" class="btn-danger">Dispute Failed Delivery</button>
+          <p class="head-sub">Within {{ dispute_window_days }} days. While disputed, this refusal won't count against cash on delivery.</p>
+        </form>
+      {% elif order.delivery_failure.dispute_status == "disputed" %}
+        <p class="head-sub">Your dispute is awaiting a StoreHub staff decision. It does not count against cash on delivery yet.</p>
+      {% else %}
+        <p class="head-sub">Dispute outcome: {{ order.delivery_failure.get_dispute_status_display }}.
+        {% if order.delivery_failure.dispute_response %}{{ order.delivery_failure.dispute_response }}{% endif %}</p>
+      {% endif %}
+    </div>
+  {% elif not failure_confirmation and dropoff_claim %}
+    <div class="card">
+      <h3>Can't accept this delivery?</h3>
+      <p class="head-sub">If you refused the parcel or couldn't be reached, confirm it here so your courier has proof.</p>
+      <form method="POST" action="{% url 'delivery:confirm_failure' order.id %}" style="margin-top:12px">
+        {% csrf_token %}
+        <div class="field">
+          <label for="confirm_note">Note (optional)</label>
+          <input type="text" id="confirm_note" name="note" maxlength="500" style="width:100%;padding:10px">
+        </div>
+        <button type="submit" class="btn-danger">Confirm Delivery Failed</button>
+      </form>
     </div>
   {% endif %}
 

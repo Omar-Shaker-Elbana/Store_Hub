@@ -293,6 +293,7 @@
     <button type="submit" class="search-submit">Search</button>
   </form>
   <div class="nav-links">
+    <a href="{% url 'notifications' %}">Notifications{% if unread_notification_count %} <span style="background:var(--danger,#ef4444);color:#fff;font-size:11px;font-weight:700;border-radius:999px;padding:2px 7px;line-height:1.4">{{ unread_notification_count }}</span>{% endif %}</a>
     <a href="{% url 'home' %}">Home</a>
      <a href="{% url 'shopper_interface:wishlist' %}" class="nav-icon-link">
       <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M20.8 4.6a5.5 5.5 0 0 0-7.8 0L12 5.6l-1-1a5.5 5.5 0 0 0-7.8 7.8l1 1L12 21l7.8-7.6 1-1a5.5 5.5 0 0 0 0-7.8z"/></svg>
@@ -341,7 +342,7 @@
         {% with stock=item.product.current_stock|default_if_none:0 %}
         <div class="item-card"
              id="row-{{ item.id }}"
-             data-price="{{ item.product.discounted_price|default:item.product.selling_price|default_if_none:0 }}"
+             data-price="{{ item.product.effective_price|default_if_none:0|floatformat:2 }}"
              data-quantity="{{ item.quantity }}">
 
           <div class="item-thumb">
@@ -356,8 +357,8 @@
 
           <div class="item-info">
             <a href="{% url 'view_product' item.product.id %}"><h4>{{ item.product.name|default:"Unnamed product" }}</h4></a>
-            {% if item.product.selling_price %}
-              <div class="item-unit-price">${{ item.product.selling_price }} each</div>
+            {% if item.product.selling_price is not None %}
+              <div class="item-unit-price">${{ item.product.effective_price|default_if_none:0|floatformat:2 }} each{% if item.product.offer %} <span class="offer-badge">-{{ item.product.offer }}%</span>{% endif %}</div>
             {% else %}
               <div class="item-unit-price">Price unavailable</div>
             {% endif %}

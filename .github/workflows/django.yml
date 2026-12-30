@@ -12,7 +12,22 @@ on:
 jobs:
   build:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 30
+
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_DB: online_store_db
+          POSTGRES_USER: online_store_user
+          POSTGRES_PASSWORD: online-store-1
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
 
     strategy:
       fail-fast: false
@@ -33,9 +48,26 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r requirements.txt
 
+      - name: Lint with Ruff
+        run: python -m ruff check .
+
+      - name: Check production settings and collect static files
+        run: |
+          python manage.py check --deploy
+          python manage.py collectstatic --noinput
+        env:
+          SECRET_KEY: "ci-production-check-9f8e7d6c5b4a39281706f5e4d3c2b1a0987654ZYWVUTSRQPONMLKJ"
+          DEBUG: "False"
+          ALLOWED_HOSTS: "ci.example.com"
+
       - name: Run tests
         run: python manage.py test
         env:
-          SECRET_KEY: "django-insecure-ci-test-key-not-for-production"
+          SECRET_KEY: "ci-secret-key-9f8e7d6c5b4a39281706f5e4d3c2b1a09876543210ABCDEFG"
           GOOGLE_CLIENT_ID: "ci-dummy-client-id"
           GOOGLE_CLIENT_SECRET: "ci-dummy-client-secret"
+          POSTGRES_DB: "online_store_db"
+          POSTGRES_USER: "online_store_user"
+          POSTGRES_PASSWORD: "online-store-1"
+          POSTGRES_HOST: "localhost"
+          POSTGRES_PORT: "5432"

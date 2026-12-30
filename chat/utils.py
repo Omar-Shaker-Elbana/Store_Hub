@@ -21,7 +21,7 @@ def serialize_direct_message(message):
         "attachments": [
             {
                 "id": attachment.id,
-                "url": attachment.file.url,
+                "url": attachment.download_url,
                 "name": attachment.original_filename
                 or os.path.basename(attachment.file.name),
                 "kind": attachment.kind,

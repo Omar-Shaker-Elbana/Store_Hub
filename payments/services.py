@@ -8,6 +8,7 @@ import calendar
 from datetime import date, timedelta
 from decimal import ROUND_DOWN, Decimal, InvalidOperation
 
+from django.conf import settings
 from django.db import IntegrityError, transaction
 from django.db.models import Count, Q, Sum
 from django.utils import timezone
@@ -17,9 +18,18 @@ from merchant_interface.models import Membership
 from orders.models import Order, StoreOrder
 from returns.models import RETURN_WINDOW_DAYS, ReturnRequest
 
-from .models import Account, LedgerEntry, OrderSettlement, PayrollRun
+from .models import (
+    Account,
+    CourierCash,
+    CourierCashEntry,
+    CourierRemittance,
+    LedgerEntry,
+    OrderSettlement,
+    PayrollRun,
+)
 from .rates import (
     CENT,
+    COURIER_CASH_LIMIT,
     DELIVERY_FEE,
     FREE_DELIVERY_MINIMUM,
     PLATFORM_FEE_RATE,
@@ -258,7 +268,7 @@ def refund_return(return_request):
             store_id=store_id,
             ref=ref,
         )
-    return _post(
+    entry = _post(
         wallet,
         gross,
         "return_refund",
@@ -268,6 +278,224 @@ def refund_return(return_request):
         store_id=store_id,
         ref=ref,
     )
+    _reverse_staff_commission(return_request)
+    return entry
+
+
+# ---------------------------------------------------------------------------
+# Checkout wallet and delivery-fee refund rule (21)
+# ---------------------------------------------------------------------------
+
+
+@transaction.atomic
+def apply_wallet_to_order(user, order):
+    """Apply the shopper's wallet balance toward an order at checkout.
+
+    Cash on delivery is then collected only for the remainder. Idempotent per
+    order, and capped at the order total so a wallet can never go negative.
+    Returns the amount applied.
+    """
+    locked_order = Order.objects.select_for_update().get(pk=order.pk)
+    already = money(locked_order.wallet_applied or ZERO)
+    if already > 0:
+        return already
+    total = money(locked_order.total_price or ZERO)
+    if total <= 0 or user is None:
+        return ZERO
+    platform = _lock(platform_account())
+    wallet = _lock(user_account(user))
+    ref = f"checkout_wallet:{order.pk}"
+    if _already_paid(wallet, "checkout_wallet", ref):
+        return ZERO
+    amount = min(total, wallet.balance)
+    if amount <= 0:
+        return ZERO
+    _post(
+        wallet,
+        -amount,
+        "checkout_wallet",
+        f"Wallet applied to order #{order.pk}",
+        order_id=order.pk,
+        ref=ref,
+    )
+    _post(
+        platform,
+        amount,
+        "checkout_wallet",
+        f"Wallet payment toward order #{order.pk}",
+        order_id=order.pk,
+        ref=ref,
+    )
+    locked_order.wallet_applied = amount
+    locked_order.save(update_fields=["wallet_applied"])
+    return amount
+
+
+@transaction.atomic
+def refund_wallet_applied(order):
+    """Give back the wallet balance spent on an order that was cancelled in
+    full. Idempotent per order."""
+    locked_order = Order.objects.select_for_update().get(pk=order.pk)
+    amount = money(locked_order.wallet_applied or ZERO)
+    if amount <= 0:
+        return ZERO
+    ref = f"checkout_wallet_refund:{order.pk}"
+    platform = _lock(platform_account())
+    wallet = _lock(user_account(locked_order.user))
+    if _already_paid(wallet, "checkout_wallet_refund", ref):
+        return ZERO
+    _post(
+        platform,
+        -amount,
+        "checkout_wallet_refund",
+        f"Wallet payment refunded on cancelled order #{order.pk}",
+        order_id=order.pk,
+        ref=ref,
+    )
+    _post(
+        wallet,
+        amount,
+        "checkout_wallet_refund",
+        f"Wallet balance returned for cancelled order #{order.pk}",
+        order_id=order.pk,
+        ref=ref,
+    )
+    locked_order.wallet_applied = ZERO
+    locked_order.save(update_fields=["wallet_applied"])
+    return amount
+
+
+@transaction.atomic
+def cap_wallet_applied_to_order_total(order, *, order_total=None):
+    """Refund any wallet amount that exceeds the order's current total.
+
+    Used after a partial cancellation: the shopper keeps wallet coverage up to
+    the remaining amount due, but any excess (from cancelled items) is returned
+    to their wallet. Idempotent because the order row is locked and only the
+    excess over the current total is refunded.
+    """
+    locked_order = Order.objects.select_for_update().get(pk=order.pk)
+    applied = money(locked_order.wallet_applied or ZERO)
+    if applied <= 0:
+        return ZERO
+    total = money(locked_order.total_price if order_total is None else order_total)
+    excess = applied - total
+    if excess <= 0:
+        return ZERO
+    ref = f"checkout_wallet_refund_partial:{order.pk}:{applied}"
+    platform = _lock(platform_account())
+    wallet = _lock(user_account(locked_order.user))
+    if _already_paid(wallet, "checkout_wallet_refund", ref):
+        return ZERO
+    _post(
+        platform,
+        -excess,
+        "checkout_wallet_refund",
+        f"Excess wallet payment refunded after order #{order.pk} was partially cancelled",
+        order_id=order.pk,
+        ref=ref,
+    )
+    _post(
+        wallet,
+        excess,
+        "checkout_wallet_refund",
+        f"Wallet balance returned for cancelled items in order #{order.pk}",
+        order_id=order.pk,
+        ref=ref,
+    )
+    locked_order.wallet_applied = total
+    locked_order.save(update_fields=["wallet_applied"])
+    return excess
+
+
+@transaction.atomic
+def refund_delivery_fee(order):
+    """Refund the flat delivery fee to the customer's wallet when every unit
+    in the order was returned with the seller at fault (see
+    orders.services.DELIVERY_FEE_REFUND_RULE). Idempotent per order."""
+    locked_order = Order.objects.select_for_update().get(pk=order.pk)
+    fee = money(locked_order.delivery_fee or ZERO)
+    if fee <= 0 or money(locked_order.delivery_fee_refunded or ZERO) > 0:
+        return ZERO
+    if locked_order.user is None:
+        return ZERO
+    ref = f"delivery_fee_refund:{order.pk}"
+    platform = _lock(platform_account())
+    wallet = _lock(user_account(locked_order.user))
+    if _already_paid(wallet, "delivery_fee_refund", ref):
+        return ZERO
+    _post(
+        platform,
+        -fee,
+        "delivery_fee_refund",
+        f"Delivery fee refunded on order #{order.pk} (all items returned, seller at fault)",
+        order_id=order.pk,
+        ref=ref,
+    )
+    _post(
+        wallet,
+        fee,
+        "delivery_fee_refund",
+        f"Delivery fee refund for order #{order.pk}",
+        order_id=order.pk,
+        ref=ref,
+    )
+    locked_order.delivery_fee_refunded = fee
+    locked_order.save(update_fields=["delivery_fee_refunded"])
+    return fee
+
+
+def _reverse_staff_commission(return_request):
+    """Reverse percentage commission paid to staff on a refunded order.
+
+    Commission is earned on delivery and clawed back proportionally when a
+    return is refunded. Reversal is idempotent per return/claim and never
+    drives a worker's wallet below zero; any remainder is recorded on the
+    claim's wage_earned so the audit trail stays accurate.
+    """
+    store_order = return_request.store_order
+    so_gross = money(store_order.subtotal or ZERO)
+    if so_gross <= 0:
+        return
+    refund_share = min(Decimal("1"), money(return_request.amount) / so_gross)
+    for claim in OrderClaim.objects.select_related(
+        "membership", "claimant"
+    ).filter(store_order=store_order, status="finished"):
+        reversal_ref = f"return:{return_request.pk}:claim:{claim.pk}"
+        if _already_paid(user_account(claim.claimant), "commission_reversal", reversal_ref):
+            continue
+        commission = money(claim.wage_earned or ZERO)
+        if commission <= 0:
+            continue
+        to_reverse = (commission * refund_share).quantize(CENT, rounding=ROUND_DOWN)
+        if to_reverse <= 0:
+            continue
+        wallet = _lock(user_account(claim.claimant))
+        treasury = _lock(store_account(return_request.store))
+        taken = min(to_reverse, wallet.balance)
+        if taken > 0:
+            _post(
+                wallet,
+                -taken,
+                "commission_reversal",
+                f"Commission reversed on return #{return_request.pk} "
+                f"(order #{return_request.order_id})",
+                order_id=return_request.order_id,
+                store_id=return_request.store_id,
+                ref=reversal_ref,
+            )
+            _post(
+                treasury,
+                taken,
+                "commission_reversal",
+                f"Staff commission returned for return #{return_request.pk} "
+                f"({claim.claimant})",
+                order_id=return_request.order_id,
+                store_id=return_request.store_id,
+                ref=reversal_ref,
+            )
+        claim.wage_earned = commission - to_reverse
+        claim.save(update_fields=["wage_earned"])
 
 
 def _post_trip_fee(account, amount, description, ref, return_request):
@@ -393,7 +621,8 @@ def settle_order(order_id):
       * the commission it was sold at goes to the platform account,
       * the rest goes to that store's treasury,
       * a percentage-wage helper/manager who finished the claim gets their
-        commission out of that rest.
+        commission out of that rest (owners take profit share at payroll
+        instead, so they never get a staff commission here).
     The delivery fee agreed at checkout (nothing for free delivery) goes to
     the platform, which already advanced the courier and packing pay.
 
@@ -451,10 +680,26 @@ def settle_order(order_id):
             store_order=store_order, status="finished"
         )
         for claim in claims:
+            # Use the wage terms snapshotted when the work was claimed (falling
+            # back to the membership) so later pay changes or removal cannot
+            # alter commission for already-finished work.
             membership = claim.membership
-            if membership.wage_type != "percentage" or not membership.wage:
+            role = claim.role_at_claim or (membership.role if membership else None)
+            wage_type = claim.wage_type_at_claim or (
+                membership.wage_type if membership else None
+            )
+            wage = (
+                claim.wage_at_claim
+                if claim.wage_at_claim is not None
+                else (membership.wage if membership else None)
+            )
+            # Owners are paid through their profit share in payroll, not a
+            # per-order staff commission on top of it.
+            if role == "owner":
                 continue
-            commission = min(money(net * membership.wage / Decimal("100")), treasury.balance)
+            if wage_type != "percentage" or not wage:
+                continue
+            commission = min(money(net * wage / Decimal("100")), treasury.balance)
             if commission <= 0:
                 continue
             wallet = _lock(user_account(claim.claimant))
@@ -472,7 +717,7 @@ def settle_order(order_id):
                 wallet,
                 commission,
                 "commission",
-                f"{membership.wage}% commission on order #{order.pk} at {store}",
+                f"{wage}% commission on order #{order.pk} at {store}",
                 order_id=order.pk,
                 store_id=store.pk,
                 ref=claim_ref,
@@ -648,6 +893,77 @@ def _salary_for_month(membership, period):
     return money(membership.wage)
 
 
+def _overlap_days(start, end, period_start, period_end):
+    lo = max(start, period_start)
+    hi = min(end, period_end)
+    if hi < lo:
+        return 0
+    return (hi - lo).days + 1
+
+
+def _terms_for_month(membership, period):
+    """Yield (role,wage_type,wage,days) terms that applied in the month.
+
+    Uses MembershipTerm history when present (effective-dated, so raises and
+    departures don't rewrite past months). Falls back to the current membership
+    row for legacy data with no terms yet.
+    """
+    period_start = period.replace(day=1)
+    period_end = _month_end(period)
+    days_in_month = period_end.day
+    terms = list(membership.terms.all()) if hasattr(membership, "terms") else []
+    # If there is no term history (or it is out of sync with the membership,
+    # e.g. bulk-updated fixtures), fall back to the current membership terms.
+    if not terms or (
+        terms[-1].role != membership.role
+        or terms[-1].wage_type != membership.wage_type
+        or terms[-1].wage != membership.wage
+    ):
+        joined = membership.join_date or date.min
+        if joined > period_end:
+            return []
+        start = max(joined, period_start)
+        end = period_end
+        if not getattr(membership, "is_active", True):
+            end = min(end, getattr(membership, "end_date", None) or period_end)
+        days = _overlap_days(start, end, period_start, period_end)
+        if days <= 0:
+            return []
+        return [(membership.role, membership.wage_type, membership.wage, days, days_in_month)]
+    result = []
+    for term in terms:
+        start = max(term.effective_from, period_start)
+        term_end = term.effective_to or period_end
+        end = min(term_end, period_end)
+        days = _overlap_days(start, end, period_start, period_end)
+        if days > 0:
+            result.append((term.role, term.wage_type, term.wage, days, days_in_month))
+    return result
+
+
+def _salary_due_for_month(membership, period):
+    total = ZERO
+    for role, wage_type, wage, days, days_in_month in _terms_for_month(membership, period):
+        if role in SALARIED_ROLES and wage_type == "salary" and wage and wage > 0:
+            total += money(wage * Decimal(days) / Decimal(days_in_month))
+    return total
+
+
+def _owner_share_for_month(membership, period, pool):
+    """Owner profit share for the month, pro-rated by active owner-days.
+
+    If an owner was active only part of the month (left/joined mid-month), they
+    receive that fraction of their percentage share; unearned remainder stays in
+    the treasury (no one else gets it automatically).
+    """
+    total = ZERO
+    for role, wage_type, wage, days, days_in_month in _terms_for_month(membership, period):
+        if role == "owner" and wage_type == "percentage" and wage and wage > 0:
+            share = (pool * wage / Decimal("100")) * (Decimal(days) / Decimal(days_in_month))
+            total += share
+    return money(total)
+
+
 @transaction.atomic
 def run_payroll(store, period, *, now=None):
     """Pay one store's month. Returns the PayrollRun, or None if that month
@@ -673,12 +989,14 @@ def run_payroll(store, period, *, now=None):
     label = f"{period:%B %Y}"
 
     owed = []
-    salaried = Membership.objects.select_related("user").filter(
-        store=store, wage_type="salary", role__in=SALARIED_ROLES, wage__gt=0
-    )
-    for membership in salaried.order_by("join_date", "pk"):
-        amount = _salary_for_month(membership, period)
-        if amount:
+    # Use pay-history terms so past months use the wage/role that applied then
+    # (pro-rated on changes) and departed staff still get what they earned.
+    memberships = Membership.objects.select_related("user").filter(
+        store=store
+    ).prefetch_related("terms")
+    for membership in memberships.order_by("join_date", "pk"):
+        amount = _salary_due_for_month(membership, period)
+        if amount and amount > 0:
             owed.append((membership, amount))
     due = sum((amount for _, amount in owed), ZERO)
 
@@ -718,11 +1036,8 @@ def run_payroll(store, period, *, now=None):
 
     pool = spendable - paid
     distributed = ZERO
-    owners = Membership.objects.select_related("user").filter(
-        store=store, role="owner", wage_type="percentage", wage__gt=0
-    )
-    for membership in owners.order_by("pk"):
-        share = (pool * membership.wage / Decimal("100")).quantize(CENT, rounding=ROUND_DOWN)
+    for membership in memberships.order_by("pk"):
+        share = _owner_share_for_month(membership, period, pool).quantize(CENT, rounding=ROUND_DOWN)
         share = min(share, pool - distributed)
         if share <= 0:
             continue
@@ -732,7 +1047,7 @@ def run_payroll(store, period, *, now=None):
             treasury,
             -share,
             "profit_share",
-            f"{label} profit share to {membership.user} ({membership.wage}%)",
+            f"{label} profit share to {membership.user}",
             store_id=store.pk,
             ref=ref,
         )
@@ -740,7 +1055,7 @@ def run_payroll(store, period, *, now=None):
             wallet,
             share,
             "profit_share",
-            f"{label} profit share ({membership.wage}%) at {store}",
+            f"{label} profit share at {store}",
             store_id=store.pk,
             ref=ref,
         )
@@ -778,9 +1093,11 @@ def _store_accounts(stores):
 def close_due_payrolls(stores=None, now=None):
     """Pay every fully finished month that hasn't been paid yet.
 
-    Nothing in this project runs a scheduler, so (like the claim-expiry
-    helpers) this is called opportunistically when a wallet or the platform
-    page is opened. `python manage.py run_payroll` does the same from cron.
+    Run by the scheduled `run_payroll` job (`python manage.py run_payroll` from
+    cron / systemd timer / CI schedule, see deploy/ and .github/workflows/).
+    Never called from page views. Each store+month is protected by a treasury
+    row lock and a unique PayrollRun constraint, so running the job twice
+    (even concurrently) never pays a month twice.
     """
     this_month = (now or timezone.now()).date().replace(day=1)
     closed = 0
@@ -794,24 +1111,13 @@ def close_due_payrolls(stores=None, now=None):
 
 
 def run_payroll_now(stores=None, now=None):
-    """Early close: pay everything up to the *current* month right now, from
-    cleared money only. A month whose salaries are waiting on held money is
-    skipped and paid later. Returns how many stores had the current month paid."""
-    this_month = (now or timezone.now()).date().replace(day=1)
-    close_due_payrolls(stores=stores, now=now)
-    ran = 0
-    for account in _store_accounts(stores):
-        months = _unpaid_months(account)
-        # A store with no sales yet has no unpaid months; still record one.
-        month = next(months, this_month)
-        while month <= this_month:
-            if not run_payroll(account.store, month, now=now):
-                break
-            if month == this_month:
-                ran += 1
-                break
-            month = next(months)
-    return ran
+    """Close finished payroll months now.
+
+    An unfinished (current) month is not paid early, because that would pay a
+    full month before it is earned. It is paid when the month is finished by
+    close_due_payrolls() / the scheduled run_payroll command.
+    """
+    return close_due_payrolls(stores=stores, now=now)
 
 
 # ---------------------------------------------------------------------------
@@ -833,13 +1139,160 @@ def parse_amount(raw):
     return amount
 
 
+# ---------------------------------------------------------------------------
+# Courier cash held on hand (cash-on-delivery / return fees) and remittances
+# ---------------------------------------------------------------------------
+
+
+def courier_cash_limit():
+    return money(getattr(settings, "COURIER_CASH_LIMIT", COURIER_CASH_LIMIT))
+
+
+def _lock_courier_cash(courier):
+    """Inside a transaction: get or create this courier's cash record locked."""
+    cash = CourierCash.objects.select_for_update().filter(courier=courier).first()
+    if cash:
+        return cash
+    try:
+        with transaction.atomic():
+            return CourierCash.objects.create(courier=courier)
+    except IntegrityError:
+        return CourierCash.objects.select_for_update().get(courier=courier)
+
+
+def courier_cash(courier):
+    """Read-only summary of how much shopper cash a courier is holding."""
+    record = CourierCash.objects.filter(courier=courier).first()
+    if record is None:
+        return {"collected": ZERO, "remitted": ZERO, "outstanding": ZERO}
+    return {
+        "collected": record.collected,
+        "remitted": record.remitted,
+        "outstanding": record.outstanding,
+    }
+
+
+def outstanding_cash(courier):
+    return courier_cash(courier)["outstanding"]
+
+
+def available_to_withdraw(user):
+    """Trip pay / wages minus any shopper cash still in the courier's hands."""
+    return max(ZERO, wallet_balance(user) - outstanding_cash(user))
+
+
+@transaction.atomic
+def record_cash_collection(courier, raw_amount, *, claim=None, order_id=None):
+    """Record shopper cash physically collected by a courier.
+
+    Idempotent per delivery claim: completing the same claim twice can never
+    add the cash twice. Safe to call from inside complete_claim's transaction.
+    """
+    amount = money(raw_amount)
+    if amount <= 0:
+        return None
+    ref = f"delivery_claim:{claim.pk}" if claim else ""
+    if ref and CourierCashEntry.objects.filter(
+        courier=courier, kind=CourierCashEntry.COLLECTION, ref=ref
+    ).exists():
+        return None
+    cash = _lock_courier_cash(courier)
+    label = f"Cash collected on {claim.mission.get_kind_display()} (claim #{claim.pk})" if claim else "Cash collected"
+    entry = CourierCashEntry.objects.create(
+        courier=courier,
+        kind=CourierCashEntry.COLLECTION,
+        amount=amount,
+        description=label,
+        claim=claim,
+        order_id=order_id,
+        ref=ref,
+    )
+    cash.collected = cash.collected + amount
+    cash.save(update_fields=["collected", "updated_at"])
+    return entry
+
+
+@transaction.atomic
+def record_remittance(courier, raw_amount, *, note="", recorded_by=None):
+    """Record a courier handing collected cash over to the platform."""
+    amount = parse_amount(raw_amount)
+    cash = _lock_courier_cash(courier)
+    if amount > cash.outstanding:
+        raise WalletError(
+            f"{courier} only owes ${cash.outstanding} in cash — remit at most that amount."
+        )
+    remittance = CourierRemittance.objects.create(
+        courier=courier,
+        amount=amount,
+        note=(note or "").strip(),
+        recorded_by=recorded_by,
+    )
+    CourierCashEntry.objects.create(
+        courier=courier,
+        kind=CourierCashEntry.REMITTANCE,
+        amount=amount,
+        description=note or f"Cash remittance #{remittance.pk}",
+        remittance=remittance,
+        ref=f"remittance:{remittance.pk}",
+    )
+    cash.remitted = cash.remitted + amount
+    cash.save(update_fields=["remitted", "updated_at"])
+    return remittance
+
+
+def courier_cash_summary():
+    """Reconciliation for the platform page: collected = remitted + outstanding.
+
+    Totals come straight from the append-only ledger, with the per-courier
+    `CourierCash` outstanding shown alongside so any drift is visible.
+    """
+    rows = []
+    for record in CourierCash.objects.select_related("courier").order_by(
+        "-updated_at", "courier__username"
+    ):
+        entries = record.courier.cash_entries
+        collected = entries.filter(kind=CourierCashEntry.COLLECTION).aggregate(
+            t=Sum("amount")
+        )["t"] or ZERO
+        remitted = entries.filter(kind=CourierCashEntry.REMITTANCE).aggregate(
+            t=Sum("amount")
+        )["t"] or ZERO
+        rows.append(
+            {
+                "courier": record.courier,
+                "collected": collected,
+                "remitted": remitted,
+                "outstanding": collected - remitted,
+                "recorded_outstanding": record.outstanding,
+            }
+        )
+    totals = {
+        "collected": sum((r["collected"] for r in rows), ZERO),
+        "remitted": sum((r["remitted"] for r in rows), ZERO),
+        "outstanding": sum((r["outstanding"] for r in rows), ZERO),
+    }
+    return {
+        "rows": rows,
+        "remittances": CourierRemittance.objects.select_related("courier", "recorded_by")[:50],
+        "totals": totals,
+        "limit": courier_cash_limit(),
+    }
+
+
 @transaction.atomic
 def withdraw(user, raw_amount):
-    """Take money out of a wallet. Only ever subtracts what was asked, and
-    never more than the available balance. Returns the ledger entry."""
+    """Take money out of a wallet. Outstanding courier cash is held against
+    the balance so trip pay can't be withdrawn while shopper cash is on hand."""
     amount = parse_amount(raw_amount)
     wallet = _lock(user_account(user))
-    if amount > wallet.balance:
+    outstanding = outstanding_cash(user)
+    available = max(ZERO, wallet.balance - outstanding)
+    if amount > available:
+        if outstanding > 0:
+            raise WalletError(
+                f"You are holding ${outstanding} in unremitted cash. "
+                f"Remit it before withdrawing (available to withdraw: ${available})."
+            )
         raise WalletError(
             f"You can only withdraw up to your available balance (${wallet.balance})."
         )
@@ -952,6 +1405,22 @@ def platform_summary():
         )["t"]
         or ZERO,
         "orders_settled": OrderSettlement.objects.count(),
+        "cash_collected": sum(
+            CourierCashEntry.objects.filter(kind=CourierCashEntry.COLLECTION).values_list(
+                "amount", flat=True
+            ),
+            ZERO,
+        ),
+        "cash_remitted": sum(
+            CourierCashEntry.objects.filter(kind=CourierCashEntry.REMITTANCE).values_list(
+                "amount", flat=True
+            ),
+            ZERO,
+        ),
+        "cash_outstanding": sum(
+            CourierCash.objects.values_list("collected", flat=True)
+        )
+        - sum(CourierCash.objects.values_list("remitted", flat=True)),
     }
 
 

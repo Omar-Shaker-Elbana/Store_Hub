@@ -1,9 +1,12 @@
+from decimal import Decimal
+
 from django.contrib import messages
 from django.contrib.auth.decorators import login_required
 from django.core.paginator import Paginator
 from django.db import transaction
 from django.shortcuts import get_object_or_404, redirect, render
 
+from delivery.models import StorePickupLocation
 from delivery.services import cod_block_message
 from merchant_interface.models import Membership, Store
 from notifications.models import Notification
@@ -14,6 +17,7 @@ from shopper_interface.models import Cart, CartItem
 from . import forms
 from .forms import StoreOrderStatusForm
 from .models import Order, OrderItem, StoreOrder
+from .services import DELIVERY_FEE_REFUND_RULE, DELIVERY_FEE_RULE, WALLET_CHECKOUT_RULE
 
 
 @login_required
@@ -23,7 +27,7 @@ def manage_store_orders(request, store_id):
         messages.error(request, "Store not found.")
         return redirect("create_store")
 
-    user_membership = Membership.objects.filter(user=request.user, store=store).first()
+    user_membership = Membership.objects.filter(user=request.user, store=store, is_active=True).first()
     if not user_membership:
         messages.error(request, "You do not have permission to view this store.")
         return redirect("create_store")
@@ -58,25 +62,16 @@ def manage_store_orders(request, store_id):
 
         if form.is_valid():
             with transaction.atomic():
+                # Cancellation restock, shopper notice, order-total recalculation
+                # and delivery/packing task updates all run through orders.signals
+                # (shared with Django admin), so pass the sender along.
+                store_order._cancellation_sender = request.user
                 updated_store_order = form.save()
 
-                # Cancellation needs to give the stock back — nothing in the
-                # codebase did this before (flagged as a missing feature).
                 if (
-                    updated_store_order.status == "Cancelled"
-                    and previous_status != "Cancelled"
+                    updated_store_order.status != previous_status
+                    and updated_store_order.status != "Cancelled"
                 ):
-                    for order_item in updated_store_order.items.select_related(
-                        "product"
-                    ):
-                        product = order_item.product
-                        product.current_stock = (
-                            product.current_stock or 0
-                        ) + order_item.quantity
-                        product.sold = max((product.sold or 0) - order_item.quantity, 0)
-                        product.save()
-
-                if updated_store_order.status != previous_status:
                     Notification.objects.create(
                         recipient=updated_store_order.order.user,
                         sender=request.user,
@@ -85,7 +80,21 @@ def manage_store_orders(request, store_id):
                             f"{updated_store_order.status}."
                         ),
                     )
-            messages.success(request, "Order status updated!")
+                missing_pickup = (
+                    updated_store_order.status == "Shipped"
+                    and not StorePickupLocation.objects.filter(store=store)
+                    .exclude(address="")
+                    .exists()
+                )
+            if missing_pickup:
+                messages.warning(
+                    request,
+                    "Order marked Shipped, but no pickup address is on file, so no "
+                    "courier mission was dispatched. Add a pickup address and phone "
+                    "in Edit Store before shipping orders.",
+                )
+            else:
+                messages.success(request, "Order status updated!")
         else:
             for error in form.errors.values():
                 messages.error(request, error.as_text())
@@ -97,6 +106,7 @@ def manage_store_orders(request, store_id):
         "user_membership": user_membership,
         "can_manage": can_manage,
         "store_orders": store_orders,
+        "delivery_fee_rule": DELIVERY_FEE_RULE,
     }
     return render(request, "merchant_interface/manage_store_orders.html", context)
 
@@ -117,16 +127,25 @@ def checkout_view(request):
         messages.error(request, "Your cart is empty!")
         return redirect("shopper_interface:cart")
 
-    subtotal = sum(
-        (item.quantity or 0) * (item.product.discounted_price or item.product.selling_price or 0)
-        for item in items
-        if item.product
-    )
+    subtotal = Decimal("0.00")
+    for item in items:
+        price = item.product.effective_price if item.product else None
+        if price is None or price < 0:
+            messages.error(
+                request,
+                f"{getattr(item.product, 'name', 'An item')} has no valid price.",
+            )
+            return redirect("shopper_interface:cart")
+        subtotal += (item.quantity or 0) * price
 
     order_form = forms.OrderForm()
 
     # Flat delivery fee, free above a minimum (see payments/rates.py).
     fee = delivery_fee(subtotal)
+    from payments import services as payments_services
+
+    wallet_balance = payments_services.wallet_balance(request.user)
+    wallet_applied = min(wallet_balance, subtotal + fee)
 
     return render(
         request,
@@ -139,6 +158,11 @@ def checkout_view(request):
             "total": subtotal + fee,
             "order_form": order_form,
             "cod_blocked": cod_block_message(request.user),
+            "wallet_balance": wallet_balance,
+            "wallet_applied": wallet_applied,
+            "cash_due": subtotal + fee - wallet_applied,
+            "delivery_fee_refund_rule": DELIVERY_FEE_REFUND_RULE,
+            "wallet_checkout_rule": WALLET_CHECKOUT_RULE,
         },
     )
 
@@ -178,11 +202,19 @@ def Place_Order_View(request):
     locked_products = Product.objects.select_for_update().in_bulk(product_ids)
 
     for item in items:
-        product = locked_products[item.product_id]
-        if not product.is_active or not product.store.enabled:
-            messages.error(request, f"{product.name} is no longer available.")
+        quantity = item.quantity or 0
+        if quantity < 1:
+            messages.error(request, "Your cart contains an invalid quantity. Please review your cart.")
             return redirect("shopper_interface:cart")
-        if product.current_stock < item.quantity:
+        product = locked_products.get(item.product_id)
+        if product is None or not product.is_active or not product.store.enabled:
+            name = getattr(product, "name", "An item")
+            messages.error(request, f"{name} is no longer available.")
+            return redirect("shopper_interface:cart")
+        if (product.current_stock or 0) <= 0:
+            messages.error(request, f"{product.name} is out of stock.")
+            return redirect("shopper_interface:cart")
+        if product.current_stock < quantity:
             messages.error(
                 request, f"{product.name} has only {product.current_stock} in stock!"
             )
@@ -190,20 +222,37 @@ def Place_Order_View(request):
 
     # Priced from the same current prices the order lines are saved with (not
     # the cart's cached total), so the fee and the cash collected always agree.
-    subtotal = sum(
-        (locked_products[item.product_id].discounted_price
-         or locked_products[item.product_id].selling_price
-         or 0) * item.quantity
-        for item in items
-    )
+    # A product with no usable price must never reach arithmetic here (25).
+    subtotal = Decimal("0.00")
+    for item in items:
+        price = locked_products[item.product_id].effective_price
+        if price is None or price < 0:
+            messages.error(
+                request, f"{locked_products[item.product_id].name} has no valid price."
+            )
+            return redirect("shopper_interface:cart")
+        subtotal += price * (item.quantity or 0)
+    if not items:
+        messages.error(request, "Your cart is empty or contains unavailable items.")
+        return redirect("shopper_interface:cart")
     fee = delivery_fee(subtotal)
 
+    order_data = {
+        key: value
+        for key, value in order_form.cleaned_data.items()
+        if key != "use_wallet"
+    }
     current_order = Order.objects.create(
         user=request.user,
         total_price=subtotal + fee,
         delivery_fee=fee,
-        **order_form.cleaned_data,
+        **order_data,
     )
+    if order_form.cleaned_data.get("use_wallet"):
+        from payments import services as payments_services
+
+        payments_services.apply_wallet_to_order(request.user, current_order)
+        current_order.refresh_from_db()
 
     # Fan the cart out into one StoreOrder per merchant, so each store can
     # later update its own fulfillment status independently.
@@ -217,15 +266,16 @@ def Place_Order_View(request):
             )
             store_orders[product.store_id] = store_order
 
-        price = product.discounted_price or product.selling_price
+        price = product.effective_price
+        quantity = item.quantity
         OrderItem.objects.create(
             store_order=store_order,
             product=product,
-            quantity=item.quantity,
+            quantity=quantity,
             price_at_purchase=price,
         )
-        product.current_stock -= item.quantity
-        product.sold = (product.sold or 0) + item.quantity
+        product.current_stock -= quantity
+        product.sold = (product.sold or 0) + quantity
         product.save()
 
     for store_order in store_orders.values():

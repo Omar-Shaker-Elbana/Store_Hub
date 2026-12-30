@@ -169,7 +169,9 @@ class ProductModelTests(ProductsTestBase):
         self.assertTrue(self.product.is_active)
 
     def test_product_defaults(self):
-        product = Product.objects.create(category=self.category, store=self.store)
+        product = Product.objects.create(
+            category=self.category, store=self.store, selling_price=Decimal("10.00")
+        )
         self.assertEqual(product.sold, 0)
         self.assertEqual(product.current_stock, 0)
 
@@ -177,7 +179,8 @@ class ProductModelTests(ProductsTestBase):
         import datetime
 
         newer = Product.objects.create(
-            name="Newer Laptop", category=self.category, store=self.store
+            name="Newer Laptop", category=self.category, store=self.store,
+            selling_price=Decimal("10.00"),
         )
         Product.objects.filter(id=newer.id).update(
             creation_date=datetime.date.today() + datetime.timedelta(days=1)
@@ -187,7 +190,9 @@ class ProductModelTests(ProductsTestBase):
 
     def test_deleting_store_cascades_to_products(self):
         store = Store.objects.create(name="Temp Store", niche=self.niche)
-        product = Product.objects.create(category=self.category, store=store)
+        product = Product.objects.create(
+            category=self.category, store=store, selling_price=Decimal("10.00")
+        )
         store.delete()
         self.assertFalse(Product.objects.filter(id=product.id).exists())
 
@@ -212,6 +217,7 @@ class ProductModelTests(ProductsTestBase):
             name="Discontinued",
             category=self.category,
             store=self.store,
+            selling_price=Decimal("10.00"),
             is_active=False,
         )
         active_names = set(Product.active.values_list("name", flat=True))
@@ -221,7 +227,7 @@ class ProductModelTests(ProductsTestBase):
     def test_discounted_price_with_offer(self):
         self.product.offer = Decimal("10.00")
         self.product.save()
-        self.assertEqual(self.product.discounted_price, Decimal("809.991"))
+        self.assertEqual(self.product.discounted_price, Decimal("809.99"))
 
     def test_discounted_price_without_offer_returns_selling_price(self):
         self.assertIsNone(self.product.offer)
@@ -275,7 +281,8 @@ class SpecModelTests(ProductsTestBase):
 
     def test_same_spec_type_allowed_on_different_products(self):
         other_product = Product.objects.create(
-            name="Other", description="x", category=self.category, store=self.store
+            name="Other", description="x", category=self.category, store=self.store,
+            selling_price=Decimal("10.00"),
         )
         Spec.objects.create(product=self.product, spec_type=self.ram_type, value="16GB")
         spec = Spec.objects.create(
@@ -716,7 +723,7 @@ class UpdateProductViewTests(ProductsTestBase):
 
     def test_member_can_deactivate_product(self):
         self.login_owner()
-        response = self.client.post(
+        self.client.post(
             self.url, data={"delete_product_btn": "1"}, follow=True
         )
         self.product.refresh_from_db()
@@ -762,7 +769,7 @@ class ViewProductViewTests(ProductsTestBase):
             user=self.shopper, product=self.product, stars=3, comment="Just okay"
         )
         Review.objects.filter(id=older.id).update(creation_date="2020-01-01")
-        newer = Review.objects.create(
+        Review.objects.create(
             user=self.outsider, product=self.product, stars=5, comment="Loved it"
         )
         response = self.client.get(self.url)

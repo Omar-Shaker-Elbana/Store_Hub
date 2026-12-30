@@ -1,0 +1,55 @@
+{% extends "payments/_base.html" %}
+{% block title %}Overdue picked-up parcels{% endblock %}
+
+{% block nav %}
+  <a href="{% url 'payments:platform' %}">Platform</a>
+  <a href="{% url 'payments:courier_cash' %}">Courier Cash</a>
+  <a href="{% url 'returns:appeals' %}">Appeals</a>
+  <a href="{% url 'delivery:failure_rates' %}">Delivery Risks</a>
+  <a href="{% url 'delivery:overdue_claims' %}" class="active">Overdue Parcels</a>
+  <a href="{% url 'delivery:blocked_orders' %}">Blocked Orders</a>
+  <a href="{% url 'admin:index' %}">Admin</a>
+{% endblock %}
+
+{% block content %}
+  <div class="page-head">
+    <h1>Overdue picked-up parcels</h1>
+    <p class="head-sub">A picked-up mission never reopens automatically. Both the courier and StoreHub staff are flagged when its 24-hour window passes. Confirm where the parcel is before returning it to the pool or assigning it to another courier.</p>
+  </div>
+
+  <div class="card">
+    {% if claims %}
+      <div class="table-scroll">
+        <table>
+          <thead>
+            <tr><th>Mission</th><th>Courier</th><th>Order</th><th>Picked up</th><th>Flagged overdue</th><th>Reassign after confirming location</th></tr>
+          </thead>
+          <tbody>
+            {% for claim in claims %}
+              <tr>
+                <td>#{{ claim.mission_id }}<br><span class="muted">{{ claim.mission.get_kind_display }}</span></td>
+                <td>{{ claim.courier }}</td>
+                <td>#{{ claim.mission.order_id }}</td>
+                <td>{{ claim.picked_up_at|date:"M j, H:i" }}</td>
+                <td>{% if claim.flagged_overdue_at %}{{ claim.flagged_overdue_at|date:"M j, H:i" }}{% else %}Just now{% endif %}</td>
+                <td>
+                  <form method="POST" action="{% url 'delivery:reassign_claim' claim.pk %}">
+                    {% csrf_token %}
+                    <input type="text" name="parcel_location" maxlength="255" placeholder="Where is the parcel?" required style="width:200px;padding:6px;margin-bottom:6px">
+                    <input type="text" name="new_courier" placeholder="Courier user ID (optional)" style="width:160px;padding:6px;margin-bottom:6px">
+                    <div>
+                      <button type="submit" class="btn btn-ghost">Return to pool</button>
+                      <button type="submit" name="assign" value="1" class="btn">Assign to courier</button>
+                    </div>
+                  </form>
+                </td>
+              </tr>
+            {% endfor %}
+          </tbody>
+        </table>
+      </div>
+    {% else %}
+      <p class="empty-row">No picked-up missions are overdue right now.</p>
+    {% endif %}
+  </div>
+{% endblock %}

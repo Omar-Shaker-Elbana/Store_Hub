@@ -137,6 +137,7 @@
     <img src="{% static 'landing/imgs/logo.png' %}" alt="StoreHub logo">
   </a>
   <div class="nav-links">
+    <a href="{% url 'notifications' %}">Notifications{% if unread_notification_count %} <span style="background:var(--danger,#ef4444);color:#fff;font-size:11px;font-weight:700;border-radius:999px;padding:2px 7px;line-height:1.4">{{ unread_notification_count }}</span>{% endif %}</a>
     <a href="{% url 'home' %}">Home</a>
     <a href="{% url 'profile' %}">Profile</a>
   </div>
@@ -162,8 +163,8 @@
     <div class="icon-badge">
       <svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 3h18v4H3z"/><path d="M5 7v13a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1V7"/><path d="M9 21V12h6v9"/></svg>
     </div>
-    <h1>This feature is for merchants</h1>
-    <p>Chat, store announcements, and merchant tools are only available to registered merchants. Becoming one takes a few seconds — no fees, no approval wait.</p>
+    <h1>Join or create a store</h1>
+    <p>Store tools are available once you join or create a store. Chat and announcements are open to every store member and anyone with an active job invitation. Becoming one takes a few seconds — no fees, no approval wait.</p>
   </div>
 
   <div class="benefits">
@@ -172,7 +173,7 @@
         <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 11.5a8.38 8.38 0 0 1-.9 3.8 8.5 8.5 0 0 1-7.6 4.7 8.38 8.38 0 0 1-3.8-.9L3 21l1.9-5.7a8.38 8.38 0 0 1-.9-3.8 8.5 8.5 0 0 1 4.7-7.6 8.38 8.38 0 0 1 3.8-.9h.5a8.48 8.48 0 0 1 8 8v.5z"/></svg>
       </div>
       <h3>Direct messaging</h3>
-      <p>Chat one-on-one with other merchants, coworkers, and anyone connected through a job invitation.</p>
+      <p>Chat one-on-one with coworkers and anyone connected through an active job invitation.</p>
     </div>
     <div class="benefit-card">
       <div class="icon-badge">
