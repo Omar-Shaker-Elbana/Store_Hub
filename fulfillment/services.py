@@ -61,7 +61,7 @@ def claim_store_order(*, store_order_id, store, user):
         return None, "You don't have permission to work orders for this store."
 
     store_order = (
-        StoreOrder.objects.select_for_update()
+        StoreOrder.objects.select_for_update(of=("self",))
         .filter(id=store_order_id, store=store)
         .first()
     )
@@ -108,7 +108,7 @@ def finish_claim(*, claim_id, user):
     Returns (claim, error_message) — exactly one of the two is None.
     """
     claim = (
-        OrderClaim.objects.select_for_update()
+        OrderClaim.objects.select_for_update(of=("self", "store_order"))
         .select_related("store_order", "store_order__order", "store_order__store", "membership")
         .filter(id=claim_id)
         .first()

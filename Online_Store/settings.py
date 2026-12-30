@@ -100,6 +100,7 @@ WSGI_APPLICATION = "Online_Store.wsgi.application"
 # no POSTGRES_* variables set, SQLite remains the zero-setup default.
 #   POSTGRES_DB=online_store_db POSTGRES_USER=online_store_user \
 #   POSTGRES_PASSWORD=... POSTGRES_HOST=localhost POSTGRES_PORT=5432
+
 if os.environ.get("POSTGRES_DB"):
     DATABASES = {
         "default": {

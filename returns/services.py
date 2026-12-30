@@ -128,7 +128,7 @@ def file_return(*, order_item_id, user, quantity, reason="", reason_code="change
     Opens the customer -> merchant pickup mission in the delivery pool.
     Returns (ReturnRequest, error)."""
     item = (
-        OrderItem.objects.select_for_update()
+        OrderItem.objects.select_for_update(of=("self",))
         .select_related("store_order", "store_order__order", "store_order__store", "product")
         .filter(pk=order_item_id)
         .first()

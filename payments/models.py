@@ -115,6 +115,8 @@ class LedgerEntry(models.Model):
         ("packing", "Package packed"),
         ("commission", "Order commission"),
         ("commission_reversal", "Commission reversed on refund"),
+        ("checkout_wallet", "Wallet payment at checkout"),
+        ("checkout_wallet_refund", "Wallet payment refunded"),
         ("salary", "Monthly salary"),
         ("profit_share", "Profit share"),
         ("withdrawal", "Withdrawal"),
@@ -130,7 +132,7 @@ class LedgerEntry(models.Model):
     account = models.ForeignKey(
         Account, on_delete=models.PROTECT, related_name="entries"
     )
-    kind = models.CharField(max_length=20, choices=KIND_CHOICES)
+    kind = models.CharField(max_length=32, choices=KIND_CHOICES)
     # Signed: positive = money in, negative = money out.
     amount = models.DecimalField(max_digits=12, decimal_places=2)
     balance_after = models.DecimalField(max_digits=14, decimal_places=2)

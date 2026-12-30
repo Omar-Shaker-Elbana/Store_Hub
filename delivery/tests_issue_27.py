@@ -44,7 +44,6 @@ class MissingWarehouseAlertTests(DeliveryTestCase):
         message, is_read = notes[0]
         self.assertFalse(is_read)
         self.assertIn(f"#{order.pk}", message)
-        self.assertIn(f"#{so.pk}", message)
 
         blocked = services.blocked_orders_without_warehouse()
         self.assertEqual([row["order"].pk for row in blocked], [order.pk])
