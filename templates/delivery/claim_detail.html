@@ -343,6 +343,26 @@
             {% csrf_token %}
             <button type="submit" class="btn-danger">Release Back to Pool</button>
           </form>
+          {% if mission.kind == "return_pickup" %}
+            <form method="POST" action="{% url 'delivery:fail_claim' claim.id %}" onsubmit="return confirm('Report this return as failed?');">
+              {% csrf_token %}
+              <div class="field">
+                <label for="reason">Why did this return fail?</label>
+                <select id="reason" name="reason" required style="width:100%;padding:10px">
+                  <option value="">Choose a reason</option>
+                  {% for value, label in return_failure_reasons %}
+                    <option value="{{ value }}">{{ label }}</option>
+                  {% endfor %}
+                </select>
+              </div>
+              <div class="field">
+                <label for="note">Note (optional)</label>
+                <input type="text" id="note" name="note" maxlength="255">
+              </div>
+              <p class="subtext">A failed pickup is rescheduled up to {{ max_return_reschedules }} times, then the return is cancelled.</p>
+              <button type="submit" class="btn-danger">Report Return Failure</button>
+            </form>
+          {% endif %}
 
         {% elif can_act and claim.status == "picked_up" %}
           <form method="POST" action="{% url 'delivery:complete_claim' claim.id %}">
@@ -408,7 +428,7 @@
               </div>
               <button type="submit" class="btn-danger">Report Failed Delivery</button>
             </form>
-          {% elif mission.kind == "return_pickup" or mission.kind == "return_dropoff" %}
+          {% elif mission.kind == "return_dropoff" %}
             <form method="POST" action="{% url 'delivery:fail_claim' claim.id %}" onsubmit="return confirm('Report this return as failed?');">
               {% csrf_token %}
               <div class="field">
@@ -424,11 +444,7 @@
                 <label for="note">Note (optional)</label>
                 <input type="text" id="note" name="note" maxlength="255">
               </div>
-              {% if mission.kind == "return_pickup" %}
-                <p class="subtext">A failed pickup is rescheduled up to {{ max_return_reschedules }} times, then the return is cancelled.</p>
-              {% else %}
-                <p class="subtext">The item goes back to the store, which owns it, and the customer is not charged the re-delivery fee.</p>
-              {% endif %}
+              <p class="subtext">The item goes back to the store, which owns it, and the customer is not charged the re-delivery fee.</p>
               <button type="submit" class="btn-danger">Report Return Failure</button>
             </form>
           {% endif %}

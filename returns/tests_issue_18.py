@@ -1,7 +1,4 @@
-from datetime import timedelta
 from decimal import Decimal as D
-
-from django.utils import timezone
 
 from delivery.models import DeliveryClaim, DeliveryMission
 from delivery import services as delivery_services
@@ -16,12 +13,8 @@ class Issue18ReturnFailureTests(ReturnsTestCase):
         order, so, item = self.delivered()
         ret = self.file(item, 1)
         claim = self.claim(self.pickup_mission(ret), self.courier)
-        self.pick_up(claim, self.courier)
 
         # first failure -> reschedule
-        DeliveryClaim.objects.filter(pk=claim.pk).update(
-            picked_up_at=timezone.now() - timedelta(hours=1)
-        )
         failed, err = delivery_services.report_return_failure(
             claim_id=claim.pk, user=self.courier, reason="unreachable"
         )
@@ -46,7 +39,6 @@ class Issue18ReturnFailureTests(ReturnsTestCase):
         # second failure -> reschedule (after the delay window)
         DeliveryMission.objects.filter(pk=new_mission.pk).update(available_at=None)
         claim2 = self.claim(new_mission, self.courier2)
-        self.pick_up(claim2, self.courier2)
         result2, err = delivery_services.report_return_failure(
             claim_id=claim2.pk, user=self.courier2, reason="unreachable"
         )
@@ -62,7 +54,6 @@ class Issue18ReturnFailureTests(ReturnsTestCase):
         # third failure -> cancelled (limit reached, after delay window)
         DeliveryMission.objects.filter(pk=new_mission2.pk).update(available_at=None)
         claim3 = self.claim(new_mission2, self.courier)
-        self.pick_up(claim3, self.courier)
         _, err = delivery_services.report_return_failure(
             claim_id=claim3.pk, user=self.courier, reason="refused_handover"
         )

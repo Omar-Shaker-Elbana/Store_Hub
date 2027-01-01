@@ -117,6 +117,7 @@ class LedgerEntry(models.Model):
         ("commission_reversal", "Commission reversed on refund"),
         ("checkout_wallet", "Wallet payment at checkout"),
         ("checkout_wallet_refund", "Wallet payment refunded"),
+        ("checkout_wallet_settled", "Wallet payment settled"),
         ("salary", "Monthly salary"),
         ("profit_share", "Profit share"),
         ("withdrawal", "Withdrawal"),

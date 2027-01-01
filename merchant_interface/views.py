@@ -39,7 +39,9 @@ def _invitation_email_verified(user, email):
 
 def _notify_store_owners(store, message, *, sender=None, exclude=None):
     """Notify every owner of a store about a staffing or pay change."""
-    recipients = User.objects.filter(membership__store=store, membership__role="owner")
+    recipients = User.objects.filter(
+        membership__store=store, membership__role="owner", membership__is_active=True
+    )
     if sender is not None:
         sender_id = sender.pk if hasattr(sender, "pk") else sender
         recipients = recipients.exclude(pk=sender_id)
@@ -382,6 +384,7 @@ def manage_store_invitations(request, store_id):
             change_request = MembershipChangeRequest.objects.filter(
                 id=request.POST.get("change_request_id"),
                 membership__store=store,
+                membership__is_active=True,
                 status="pending",
                 requires_owner_approval=True,
                 owner_approved=False,
@@ -461,6 +464,7 @@ def manage_store_invitations(request, store_id):
         "pending_owner_changes": (
             MembershipChangeRequest.objects.filter(
                 membership__store=store,
+                membership__is_active=True,
                 status="pending",
                 requires_owner_approval=True,
                 owner_approved=False,
@@ -648,7 +652,7 @@ def _reassign_owner_share(store, departing_wage, *, exclude_id=None):
         return
     owners = list(
         Membership.objects.select_for_update()
-        .filter(store=store, role="owner")
+        .filter(store=store, role="owner", is_active=True)
         .exclude(pk=exclude_id)
         .order_by("pk")
     )
@@ -754,6 +758,13 @@ def remove_membership(request, membership_id):
         locked.is_active = False
         locked.end_date = timezone.now().date()
         locked.save(update_fields=["is_active", "end_date"])
+        MembershipInvitation.objects.filter(
+            store=store, inviter=locked.user, status="pending"
+        ).update(status="rejected")
+        MembershipChangeRequest.objects.filter(
+            Q(membership=locked) | Q(membership__store=store, requested_by=locked.user),
+            status="pending",
+        ).update(status="rejected")
 
     if is_self:
         _notify_store_owners(
@@ -801,7 +812,7 @@ def my_job_invitations(request):
         inviter=request.user, status="pending"
     ).select_related("store")
     change_requests = MembershipChangeRequest.objects.filter(
-        membership__user=request.user, status="pending"
+        membership__user=request.user, membership__is_active=True, status="pending"
     ).exclude(requires_owner_approval=True, owner_approved=False).select_related(
         "membership__store", "requested_by"
     )
@@ -858,7 +869,7 @@ def my_job_invitations(request):
                         # both acceptances reading the same stale value.
                         inviter_membership = (
                             Membership.objects.select_for_update()
-                            .filter(user=invitation.inviter, store=invitation.store)
+                            .filter(user=invitation.inviter, store=invitation.store, role="owner", is_active=True)
                             .first()
                         )
                         available = (
@@ -941,6 +952,7 @@ def my_job_invitations(request):
                 MembershipChangeRequest.objects.filter(
                     id=change_request_id,
                     membership__user=request.user,
+                    membership__is_active=True,
                     status="pending",
                 )
                 .exclude(requires_owner_approval=True, owner_approved=False)
@@ -1215,7 +1227,7 @@ def accept_invitation(request, token):
         with transaction.atomic():
             inviter_membership = (
                 Membership.objects.select_for_update()
-                .filter(user=invitation.inviter, store=invitation.store)
+                .filter(user=invitation.inviter, store=invitation.store, role="owner", is_active=True)
                 .first()
             )
             available = (inviter_membership.wage or 0) if inviter_membership else 0

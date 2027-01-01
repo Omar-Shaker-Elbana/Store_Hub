@@ -977,6 +977,7 @@ class PlatformViewTests(TestCase):
         self.client.force_login(self.root)
         next_month = aware(services.next_month(timezone.now().date().replace(day=1)) + timedelta(days=2))
         with patch("payments.services.timezone.now", return_value=next_month):
+            self.client.force_login(self.root)  # session would expire otherwise
             response = self.client.post(reverse("payments:run_payroll_now"))
             self.assertRedirects(response, self.url, fetch_redirect_response=False)
             self.assertEqual(services.wallet_balance(owner), D("70.00"))

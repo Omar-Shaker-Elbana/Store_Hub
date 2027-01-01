@@ -179,17 +179,18 @@ MEDIA_ROOT = Path(os.environ.get("MEDIA_ROOT", BASE_DIR / "media"))
 # (including `manage.py check --deploy` and production). Every value can also
 # be overridden explicitly through environment variables.
 TESTING = "test" in sys.argv
+_SECURE_DEFAULT = not (DEBUG or TESTING)
 
 
 def _env_bool(name, default):
     return os.environ.get(name, "True" if default else "False") == "True"
 
 
-SECURE_SSL_REDIRECT = _env_bool("SECURE_SSL_REDIRECT", not TESTING)
-SESSION_COOKIE_SECURE = _env_bool("SESSION_COOKIE_SECURE", not TESTING)
-CSRF_COOKIE_SECURE = _env_bool("CSRF_COOKIE_SECURE", not TESTING)
+SECURE_SSL_REDIRECT = _env_bool("SECURE_SSL_REDIRECT", _SECURE_DEFAULT)
+SESSION_COOKIE_SECURE = _env_bool("SESSION_COOKIE_SECURE", _SECURE_DEFAULT)
+CSRF_COOKIE_SECURE = _env_bool("CSRF_COOKIE_SECURE", _SECURE_DEFAULT)
 SECURE_HSTS_SECONDS = int(
-    os.environ.get("SECURE_HSTS_SECONDS", "0" if TESTING else "31536000")
+    os.environ.get("SECURE_HSTS_SECONDS", "31536000" if _SECURE_DEFAULT else "0")
 )
 SECURE_HSTS_INCLUDE_SUBDOMAINS = _env_bool("SECURE_HSTS_INCLUDE_SUBDOMAINS", True)
 SECURE_HSTS_PRELOAD = _env_bool("SECURE_HSTS_PRELOAD", True)
@@ -231,9 +232,24 @@ ACCOUNT_LOGOUT_REDIRECT_URL = "/"
 # By default, prints "sent" emails to the console (useful locally, since email
 # verification is mandatory). Set EMAIL_BACKEND in production to an SMTP or
 # transactional provider backend (and configure its EMAIL_* settings).
-EMAIL_BACKEND = os.environ.get(
-    "EMAIL_BACKEND", "django.core.mail.backends.console.EmailBackend"
+EMAIL_HOST = os.environ.get("EMAIL_HOST", "")
+EMAIL_BACKEND = os.environ.get("EMAIL_BACKEND") or (
+    "django.core.mail.backends.smtp.EmailBackend"
+    if EMAIL_HOST
+    else "django.core.mail.backends.console.EmailBackend"
 )
+EMAIL_PORT = int(os.environ.get("EMAIL_PORT") or 587)
+EMAIL_HOST_USER = os.environ.get("EMAIL_HOST_USER", "")
+EMAIL_HOST_PASSWORD = os.environ.get("EMAIL_HOST_PASSWORD", "")
+EMAIL_USE_SSL = os.environ.get("EMAIL_USE_SSL", "False") == "True"
+EMAIL_USE_TLS = (
+    os.environ.get("EMAIL_USE_TLS", "True") == "True" and not EMAIL_USE_SSL
+)
+EMAIL_TIMEOUT = int(os.environ.get("EMAIL_TIMEOUT") or 10)
+DEFAULT_FROM_EMAIL = os.environ.get("DEFAULT_FROM_EMAIL") or (
+    EMAIL_HOST_USER or "webmaster@localhost"
+)
+SERVER_EMAIL = DEFAULT_FROM_EMAIL
 
 # --- Social login ---
 SOCIALACCOUNT_PROVIDERS = {

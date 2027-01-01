@@ -57,6 +57,10 @@ class OrderClaim(models.Model):
     deadline = models.DateTimeField()
     finished_at = models.DateTimeField(null=True, blank=True)
     items_processed = models.PositiveIntegerField(null=True, blank=True)
+    # Commission taken back because of returns, and the part of it still to be
+    # recovered because the worker had already withdrawn the money.
+    commission_reversed = models.DecimalField(max_digits=10, decimal_places=2, default=0)
+    commission_owed = models.DecimalField(max_digits=10, decimal_places=2, default=0)
     # Commission this claim earned. Filled in by payments.settle_order once
     # the order is delivered and the shopper's cash has been collected.
     wage_earned = models.DecimalField(

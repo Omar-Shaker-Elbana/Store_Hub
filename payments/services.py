@@ -15,6 +15,7 @@ from django.utils import timezone
 
 from fulfillment.models import OrderClaim
 from merchant_interface.models import Membership
+from notifications.models import Notification
 from orders.models import Order, StoreOrder
 from returns.models import RETURN_WINDOW_DAYS, ReturnRequest
 
@@ -140,7 +141,7 @@ def pay_courier(claim):
         order_id=mission.order_id,
         ref=ref,
     )
-    return _post(
+    entry = _post(
         wallet,
         amount,
         "delivery_trip",
@@ -148,6 +149,8 @@ def pay_courier(claim):
         order_id=mission.order_id,
         ref=ref,
     )
+    recover_commission_debts(claim.courier)
+    return entry
 
 
 @transaction.atomic
@@ -169,7 +172,7 @@ def pay_packer(warehouse_claim):
         order_id=order_id,
         ref=ref,
     )
-    return _post(
+    entry = _post(
         wallet,
         amount,
         "packing",
@@ -177,6 +180,8 @@ def pay_packer(warehouse_claim):
         order_id=order_id,
         ref=ref,
     )
+    recover_commission_debts(warehouse_claim.worker)
+    return entry
 
 
 # ---------------------------------------------------------------------------
@@ -206,7 +211,7 @@ def pay_inspector(return_claim):
         store_id=request.store_id,
         ref=ref,
     )
-    return _post(
+    entry = _post(
         wallet,
         amount,
         "return_check",
@@ -215,6 +220,8 @@ def pay_inspector(return_claim):
         store_id=request.store_id,
         ref=ref,
     )
+    recover_commission_debts(return_claim.claimant)
+    return entry
 
 
 @transaction.atomic
@@ -446,56 +453,90 @@ def refund_delivery_fee(order):
 
 
 def _reverse_staff_commission(return_request):
-    """Reverse percentage commission paid to staff on a refunded order.
-
-    Commission is earned on delivery and clawed back proportionally when a
-    return is refunded. Reversal is idempotent per return/claim and never
-    drives a worker's wallet below zero; any remainder is recorded on the
-    claim's wage_earned so the audit trail stays accurate.
-    """
+    """Reverse percentage commission in proportion to everything refunded on
+    the store order so far. Working from the running total means several
+    partial returns add up exactly. Whatever the worker's wallet can't cover is
+    recorded on the claim and taken from their later earnings."""
     store_order = return_request.store_order
-    so_gross = money(store_order.subtotal or ZERO)
-    if so_gross <= 0:
+    gross = money(store_order.subtotal or ZERO)
+    if gross <= 0:
         return
-    refund_share = min(Decimal("1"), money(return_request.amount) / so_gross)
-    for claim in OrderClaim.objects.select_related(
-        "membership", "claimant"
-    ).filter(store_order=store_order, status="finished"):
-        reversal_ref = f"return:{return_request.pk}:claim:{claim.pk}"
-        if _already_paid(user_account(claim.claimant), "commission_reversal", reversal_ref):
-            continue
-        commission = money(claim.wage_earned or ZERO)
-        if commission <= 0:
-            continue
-        to_reverse = (commission * refund_share).quantize(CENT, rounding=ROUND_DOWN)
-        if to_reverse <= 0:
-            continue
+    earlier = ReturnRequest.objects.filter(
+        store_order=store_order, status="refunded"
+    ).exclude(pk=return_request.pk)
+    refunded = money(return_request.amount) + sum(
+        (money(ret.amount) for ret in earlier), ZERO
+    )
+
+    claims = OrderClaim.objects.select_for_update().filter(
+        store_order=store_order, status="finished"
+    )
+    for claim in claims:
         wallet = _lock(user_account(claim.claimant))
-        treasury = _lock(store_account(return_request.store))
-        taken = min(to_reverse, wallet.balance)
+        original = LedgerEntry.objects.filter(
+            account=wallet, kind="commission", ref=f"claim:{claim.pk}"
+        ).aggregate(total=Sum("amount"))["total"] or ZERO
+        if original <= 0:
+            continue
+        if refunded >= gross:
+            target = money(original)
+        else:
+            target = (original * refunded / gross).quantize(CENT, rounding=ROUND_DOWN)
+        due = target - claim.commission_reversed
+        if due <= 0:
+            continue
+        taken = min(due, wallet.balance)
         if taken > 0:
-            _post(
-                wallet,
-                -taken,
-                "commission_reversal",
-                f"Commission reversed on return #{return_request.pk} "
-                f"(order #{return_request.order_id})",
-                order_id=return_request.order_id,
-                store_id=return_request.store_id,
-                ref=reversal_ref,
+            _move_commission(
+                wallet, claim, taken,
+                f"return:{return_request.pk}:claim:{claim.pk}",
+                return_request.order_id,
             )
-            _post(
-                treasury,
-                taken,
-                "commission_reversal",
-                f"Staff commission returned for return #{return_request.pk} "
-                f"({claim.claimant})",
-                order_id=return_request.order_id,
-                store_id=return_request.store_id,
-                ref=reversal_ref,
+        short = due - taken
+        claim.commission_reversed = target
+        claim.commission_owed += short
+        claim.wage_earned = money(original) - target
+        claim.save(update_fields=["commission_reversed", "commission_owed", "wage_earned"])
+        if short > 0:
+            Notification.objects.create(
+                recipient=claim.claimant,
+                message=(
+                    f"${short} of commission on order #{return_request.order_id} was "
+                    "refunded to the customer. It will be taken from your next earnings."
+                ),
             )
-        claim.wage_earned = commission - to_reverse
-        claim.save(update_fields=["wage_earned"])
+
+
+def _move_commission(wallet, claim, amount, ref, order_id):
+    """Move reversed commission from a worker's wallet back to the store."""
+    store = claim.store_order.store
+    treasury = _lock(store_account(store))
+    for account, signed, text in (
+        (wallet, -amount, f"Commission reversed (order #{order_id})"),
+        (treasury, amount, f"Staff commission returned ({claim.claimant})"),
+    ):
+        _post(
+            account, signed, "commission_reversal", text,
+            order_id=order_id, store_id=store.pk, ref=ref,
+        )
+
+
+@transaction.atomic
+def recover_commission_debts(user):
+    """Take commission still owed out of a wallet that has just been credited."""
+    claims = OrderClaim.objects.select_for_update().filter(
+        claimant=user, commission_owed__gt=0
+    ).order_by("pk")
+    for claim in claims:
+        wallet = _lock(user_account(user))
+        taken = min(claim.commission_owed, wallet.balance)
+        if taken <= 0:
+            return
+        prefix = f"recover:{claim.pk}:"
+        number = LedgerEntry.objects.filter(account=wallet, ref__startswith=prefix).count() + 1
+        _move_commission(wallet, claim, taken, f"{prefix}{number}", claim.store_order.order_id)
+        claim.commission_owed -= taken
+        claim.save(update_fields=["commission_owed"])
 
 
 def _post_trip_fee(account, amount, description, ref, return_request):
@@ -756,6 +797,23 @@ def settle_order(order_id):
             order_id=order.pk,
             ref=f"order:{order.pk}",
         )
+    # Wallet money was already received at checkout: consume it here.
+    wallet_used = money(order.wallet_applied or ZERO)
+    if wallet_used > 0:
+        _post(
+            platform,
+            -wallet_used,
+            "checkout_wallet_settled",
+            f"Wallet payment used for order #{order.pk}",
+            order_id=order.pk,
+            ref=f"checkout_wallet:{order.pk}",
+        )
+
+    for claim in OrderClaim.objects.filter(
+        store_order__in=store_orders, status="finished"
+    ):
+        recover_commission_debts(claim.claimant)
+
     return OrderSettlement.objects.create(
         order=order,
         gross_sales=gross_total,
@@ -1060,6 +1118,9 @@ def run_payroll(store, period, *, now=None):
             ref=ref,
         )
         distributed += share
+
+    for membership in memberships:
+        recover_commission_debts(membership.user)
 
     return PayrollRun.objects.create(
         store=store,

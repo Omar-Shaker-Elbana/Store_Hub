@@ -8,6 +8,7 @@ from orders.models import StoreOrder
 from warehouse.models import Warehouse
 
 from . import services
+from .models import StorePickupLocation
 
 logger = logging.getLogger(__name__)
 
@@ -70,3 +71,19 @@ def retry_delivery_when_warehouse_changes(sender, instance, **kwargs):
         services.retry_blocked_warehouse_orders()
     except Exception:
         logger.exception("delivery: retrying blocked orders after warehouse change failed")
+
+@receiver(post_save, sender=StorePickupLocation)
+def dispatch_orders_waiting_for_pickup_address(sender, instance, **kwargs):
+    """Orders marked Shipped before the store had a pickup address get their
+    courier mission as soon as one is saved."""
+    if kwargs.get("raw") or not (instance.address or "").strip():
+        return
+    waiting = StoreOrder.objects.filter(
+        store_id=instance.store_id, status="Shipped"
+    ).order_by("pk")
+    for store_order in waiting:
+        try:
+            with transaction.atomic():
+                services.create_pickup_mission(store_order)  # idempotent
+        except Exception:
+            logger.exception("delivery: dispatching StoreOrder #%s failed", store_order.pk)

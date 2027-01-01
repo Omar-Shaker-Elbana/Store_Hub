@@ -284,7 +284,9 @@ def _warn_merchant_missing_pickup_location(store):
         "file. Add a pickup address and phone in Edit Store so couriers know "
         "where to collect your orders."
     )
-    owners = User.objects.filter(membership__store=store, membership__role="owner")
+    owners = User.objects.filter(
+        membership__store=store, membership__role="owner", membership__is_active=True
+    )
     for owner in owners:
         if not Notification.objects.filter(
             recipient=owner, message=message, is_read=False
@@ -1315,6 +1317,7 @@ def fail_delivery(*, claim_id, user, reason, note="", evidence=None):
     blocked = cod_block_message(order.user)
     if blocked and reason == DeliveryFailure.REFUSED:
         _notify(order.user, blocked)
+    payments_services.refund_wallet_applied(order)
     return claim, None
 
 
@@ -1395,8 +1398,14 @@ def report_return_failure(*, claim_id, user, reason, note=""):
     if error:
         return None, error
     mission = claim.mission
-    if mission.kind not in ("return_pickup", "return_dropoff") or claim.status != "picked_up":
-        return None, "Only a picked-up return mission can be reported as failed."
+    if mission.kind not in ("return_pickup", "return_dropoff"):
+        return None, "Only a return mission can be reported as failed."
+    # A pickup fails while the item is still with the customer; a re-delivery
+    # fails after the courier has collected the item from the store.
+    if mission.kind == "return_pickup" and claim.status != "claimed":
+        return None, "You've already collected this item, so the pickup can't be failed."
+    if mission.kind == "return_dropoff" and claim.status != "picked_up":
+        return None, "Collect the item from the store before reporting a failed re-delivery."
     if mission.return_request_id is None:
         return None, "This mission has no return request."
 

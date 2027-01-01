@@ -177,7 +177,9 @@ def store_overview(request, store_id):
         .annotate(total=Sum("amount"))
     }
     staff_wallets = list(
-        Membership.objects.filter(store=store, role__in=("helper", "manager")).select_related(
+        Membership.objects.filter(
+            store=store, role__in=("helper", "manager"), is_active=True
+        ).select_related(
             "user"
         )
     )
